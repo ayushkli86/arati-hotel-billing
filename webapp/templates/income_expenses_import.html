@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% set active_page = 'income-expenses' %}
+{% block title %}Import Expenses{% endblock %}
+{% block header_title %}Import Expenses{% endblock %}
+{% block extra_head %}
+<link rel="stylesheet" href="/static/income_expenses.css">
+{% endblock %}
+{% block content %}
+<div class="xp-page space-y-5">
+  <div class="page-heading xp-no-print">
+    <div>
+      <p class="eyebrow">Finance · Expense ledger</p>
+      <h1 class="page-title"><i class="ph ph-upload-simple" style="margin-right:.5rem;"></i>Import Expenses</h1>
+    </div>
+    <a class="btn-secondary" href="/income-expenses?date={{ business_date }}">← Back to ledger</a>
+  </div>
+
+  {% for error in errors %}<div class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{{ error }}</div>{% endfor %}
+
+  <section class="panel xp-no-print">
+    <h2 class="panel-title">1. Choose a file</h2>
+    <p class="panel-subtitle">Maximum 500 data rows and 2 MB. Accepted formats: .xlsx, .csv. Dates use YYYY-MM-DD or DD/MM/YYYY.</p>
+    <div class="mt-4 flex flex-wrap items-end gap-3">
+      <form method="post" action="/income-expenses/import/preview" enctype="multipart/form-data" class="flex flex-wrap items-end gap-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label class="block"><span class="field-label">Expense file</span><input type="file" name="file" accept=".xlsx,.csv" class="form-input" required></label>
+        <button class="btn-primary"><i class="ph ph-magnifying-glass"></i> Preview rows</button>
+      </form>
+      <a class="btn-secondary" href="/income-expenses/import-template.xlsx"><i class="ph ph-download-simple"></i> Download template</a>
+    </div>
+  </section>
+
+  {% if rows %}
+  <section class="panel xp-section !p-0">
+    <h2 class="panel-title !px-4 !pt-4">2. Review preview</h2>
+    {% if summary %}<div class="mx-4 mt-3 flex flex-wrap gap-4 text-sm"><span><strong>{{ summary.total }}</strong> rows read</span><span class="text-green-800"><strong>{{ summary.valid }}</strong> valid</span><span class="text-red-700"><strong>{{ summary.invalid }}</strong> with problems</span><span class="text-amber-700"><strong>{{ summary.duplicates }}</strong> duplicates</span></div>{% endif %}
+    <form method="post" action="/income-expenses/import/confirm" class="xp-no-print">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="token" value="{{ token }}">
+      <div class="table-scroll"><table class="xp-table">
+        <thead><tr><th>Row</th><th>Date</th><th>Category</th><th>Description</th><th class="xp-amount">Amount NPR</th><th>Method</th><th>Vendor</th><th>Reference</th><th>Status</th></tr></thead>
+        <tbody>{% for row in rows %}<tr>
+          <td>{{ row.row }}</td><td>{{ row.business_date or '—' }}</td><td>{{ row.category or '—' }}{% if row.new_category %} <span class="text-xs text-amber-700">(new)</span>{% endif %}</td>
+          <td>{{ row.description or '—' }}</td><td class="xp-amount">{{ '%.2f'|format(row.amount) }}</td><td>{{ row.payment_method }}</td><td>{{ row.vendor or '—' }}</td><td>{{ row.reference_no or '—' }}</td>
+          <td>{% if row.errors %}<span class="badge-red">{{ row.errors|join('; ') }}</span>{% else %}<span class="badge-teal">Ready</span>{% endif %}</td>
+        </tr>{% endfor %}</tbody>
+      </table></div>
+      {% if token %}
+      <div class="flex flex-wrap items-center gap-3 border-t border-slate-100 p-4">
+        {% if summary and summary.duplicates %}<label class="flex items-center gap-2 text-sm"><input type="checkbox" name="allow_duplicates" value="1"> Import duplicate rows too</label>{% endif %}
+        <span class="flex-1"></span>
+        <button class="btn-primary" {% if summary and not summary.valid %}disabled{% endif %}><i class="ph ph-check-circle"></i> Confirm import</button>
+      </div>
+      {% endif %}
+    </form>
+  </section>
+  {% else %}
+  <section class="panel"><p class="text-sm text-slate-500">Upload a file to see the preview here. Nothing is written to the ledger until you confirm.</p></section>
+  {% endif %}
+</div>
+{% endblock %}

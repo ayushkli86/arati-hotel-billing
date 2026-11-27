@@ -21,6 +21,8 @@ if errorlevel 1 (
 echo Initializing database...
 "%APP_HOME%\.venv\Scripts\python.exe" -m webapp.seed
 if errorlevel 1 goto :failed
+"%APP_HOME%\.venv\Scripts\python.exe" -m webapp.seed_menu
+if errorlevel 1 goto :failed
 
 echo Database initialized successfully!
 exit /b 0

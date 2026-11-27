@@ -8,8 +8,9 @@
   <td class="text-right">
     <button type="button" class="row-actions-btn" data-row-menu-btn aria-haspopup="menu" aria-label="Quick actions for room {{ room.number }}">⋯</button>
     <div class="row-actions-menu" data-row-menu role="menu" hidden>
-      {% if room.status == 'occupied' and row.checkout %}
+      {% if room.status == 'occupied' %}
       <button type="button" class="row-actions-item" role="menuitem" hx-get="/rooms/{{ room.id }}/checkout" hx-target="#modal-root" hx-swap="innerHTML">Checkout</button>
+      <form method="post" action="/rooms/{{ room.id }}/cancel-checkin" onsubmit="const reason=prompt('Reason for undoing check-in:'); if(!reason || !reason.trim()) return false; this.querySelector('[name=cancel_reason]').value=reason.trim(); return confirm('Undo this check-in?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="cancel_reason"><button class="row-actions-item text-red-600" role="menuitem">Cancel check-in</button></form>
       {% elif room.status in ['available', 'reserved'] %}
       <button type="button" class="row-actions-item" role="menuitem" hx-get="/rooms/{{ room.id }}/checkin" hx-target="#modal-root" hx-swap="innerHTML">Check in</button>
       {% endif %}

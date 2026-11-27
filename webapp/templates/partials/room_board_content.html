@@ -67,10 +67,12 @@
         <button hx-get="/rooms/{{ room.id }}/extend" hx-target="#modal-root" hx-swap="innerHTML">Extend stay</button>
         <button hx-get="/rooms/{{ room.id }}/charge" hx-target="#modal-root" hx-swap="innerHTML">Add charge</button>
         <a href="/mobile/kot?room_id={{ room.id }}">Send KOT</a>
+        <form method="post" action="/rooms/{{ room.id }}/cancel-checkin" onsubmit="const reason=prompt('Reason for undoing check-in:'); if(!reason || !reason.trim()) return false; this.querySelector('[name=cancel_reason]').value=reason.trim(); return confirm('Undo this check-in?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="cancel_reason"><button class="text-red-600">Cancel check-in</button></form>
         {% elif row.status == 'available' %}
-        <button hx-get="/rooms/{{ room.id }}/reserve" hx-target="#modal-root" hx-swap="innerHTML">Reserve room</button>
+        <button type="button" data-reserve-fallback="/rooms/{{ room.id }}/reserve" hx-get="/rooms/{{ room.id }}/reserve" hx-target="#modal-root" hx-swap="innerHTML">Reserve room</button>
+        {% elif row.status == 'reserved' and reservation %}
+        <form method="post" action="/reservations/{{ reservation.id }}/cancel" onsubmit="const reason=prompt('Reason for cancelling this reservation:'); if(!reason || !reason.trim()) return false; this.querySelector('[name=cancel_reason]').value=reason.trim(); return confirm('Cancel this reservation? Any deposit refund must be recorded separately.')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="cancel_reason"><button class="text-red-600">Cancel reservation</button></form>
         {% endif %}
-        <a href="/invoices?room_id={{ room.id }}">Open folio</a>
         <button hx-get="/rooms/{{ room.id }}/history" hx-target="#modal-root" hx-swap="innerHTML">Stay history</button>
         {% if current_user.role == 'admin' %}
         <button hx-get="/rooms/{{ room.id }}/rate" hx-target="#modal-root" hx-swap="innerHTML">Set rate</button>
@@ -99,12 +101,12 @@
     {% elif row.status=='dirty' %}
       <form class="inline" hx-post="/rooms/{{ room.id }}/clean" hx-target="this" hx-swap="none"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn-primary !px-3 !py-1.5 !text-xs">Mark clean</button></form>
     {% elif row.status in ('available','reserved') %}
-      <button hx-get="/rooms/{{ room.id }}/checkin" hx-target="#modal-root" hx-swap="innerHTML" class="btn-primary !px-3 !py-1.5 !text-xs">Check in</button>
+      <button type="button" hx-get="/rooms/{{ room.id }}/checkin" hx-target="#modal-root" hx-swap="innerHTML" class="btn-primary !px-3 !py-1.5 !text-xs">Check in</button>
     {% endif %}
     <details class="row-menu inline-block align-middle"><summary aria-label="More actions">⋯</summary><div class="row-menu-panel">
-      {% if row.status=='occupied' %}<button hx-get="/rooms/{{ room.id }}/extend" hx-target="#modal-root" hx-swap="innerHTML">Extend stay</button><button hx-get="/rooms/{{ room.id }}/charge" hx-target="#modal-root" hx-swap="innerHTML">Add charge</button><a href="/mobile/kot?room_id={{ room.id }}">Send KOT</a>{% endif %}
-      <button hx-get="/rooms/{{ room.id }}/history" hx-target="#modal-root" hx-swap="innerHTML">Stay history</button>
-      <a href="/invoices?room_id={{ room.id }}">Open folio</a>
+      {% if row.status=='occupied' %}<button hx-get="/rooms/{{ room.id }}/extend" hx-target="#modal-root" hx-swap="innerHTML">Extend stay</button><button hx-get="/rooms/{{ room.id }}/charge" hx-target="#modal-root" hx-swap="innerHTML">Add charge</button><a href="/mobile/kot?room_id={{ room.id }}">Send KOT</a><form method="post" action="/rooms/{{ room.id }}/cancel-checkin" onsubmit="const reason=prompt('Reason for undoing check-in:'); if(!reason || !reason.trim()) return false; this.querySelector('[name=cancel_reason]').value=reason.trim(); return confirm('Undo this check-in?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="cancel_reason"><button class="text-red-600">Cancel check-in</button></form>{% endif %}
+      {% if row.status == 'available' %}<button type="button" data-reserve-fallback="/rooms/{{ room.id }}/reserve" hx-get="/rooms/{{ room.id }}/reserve" hx-target="#modal-root" hx-swap="innerHTML">Reserve room</button>{% elif row.status == 'reserved' and row.reservation %}<form method="post" action="/reservations/{{ row.reservation.id }}/cancel" onsubmit="const reason=prompt('Reason for cancelling this reservation:'); if(!reason || !reason.trim()) return false; this.querySelector('[name=cancel_reason]').value=reason.trim(); return confirm('Cancel this reservation? Any deposit refund must be recorded separately.')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="cancel_reason"><button class="text-red-600">Cancel reservation</button></form>{% endif %}
+      <button type="button" hx-get="/rooms/{{ room.id }}/history" hx-target="#modal-root" hx-swap="innerHTML">Stay history</button>
       {% if current_user.role == 'admin' %}<button hx-get="/rooms/{{ room.id }}/rate" hx-target="#modal-root" hx-swap="innerHTML">Set rate</button>{% endif %}
     </div></details>
     </td></tr>

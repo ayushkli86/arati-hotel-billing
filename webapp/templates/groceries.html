@@ -1,0 +1,247 @@
+{% extends "base.html" %}
+{% set active_page = 'groceries' %}
+{% block title %}Groceries{% endblock %}
+{% block header_title %}Groceries{% endblock %}
+{% block extra_head %}
+<link rel="stylesheet" href="/static/groceries.css?v=2">
+<script src="/static/js/groceries.js?v=3" defer></script>
+{% endblock %}
+{% block content %}
+{% set gr_can_write = can_write and report.summary.status != 'closed' %}
+<div class="gr-page">
+  <script type="application/json" id="gr-config">
+  {
+    "csrfToken": {{ csrf_token|tojson }},
+    "businessDate": {{ business_date|tojson }},
+    "canWrite": {{ gr_can_write|tojson }},
+    "isAdmin": {{ is_admin|tojson }},
+    "status": {{ report.summary.status|tojson }},
+    "groceryTotal": {{ grocery_total|tojson }},
+    "salaryTotal": {{ salary_total|tojson }},
+    "bankOpening": {{ bank_opening|tojson }},
+    "bankClosing": {{ bank_closing|tojson }},
+    "bankOpeningSetting": {{ bank_opening_setting|tojson }},
+    "previousDay": {{ previous_day|tojson }},
+    "nextDay": {{ next_day|tojson }},
+    "groceryRows": [
+      {% for row in grocery_rows %}
+      {{ row|tojson }}{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ],
+    "salaryRows": [
+      {% for row in salary_rows %}
+      {{ row|tojson }}{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ],
+    "bankRows": [
+      {% for row in bank_rows %}
+      {{ row|tojson }}{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ]
+  }
+  </script>
+
+  <section class="page-heading gr-no-print">
+    <div class="title-wrap">
+      <div class="title-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h16l-1.4 11H5.4L4 8Z"></path><path d="M8.5 8V6a3.5 3.5 0 0 1 7 0v2"></path></svg>
+      </div>
+      <div>
+        <h1>Groceries</h1>
+        <p class="heading-subtitle">Daily purchases, salaries &amp; bank activity · Aarati Hotel, Khandbari</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button class="btn btn-ghost day-nav-btn" id="prev-day-btn" type="button" data-date="{{ previous_day }}" aria-label="Previous day" title="Previous day">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <input class="date-picker" id="business-date" type="date" value="{{ business_date }}" aria-label="Business date">
+      <button class="btn btn-ghost day-nav-btn" id="next-day-btn" type="button" data-date="{{ next_day }}" aria-label="Next day" title="Next day">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+      <button class="btn btn-ghost" id="print-btn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6M6 18H4v-6h16v6h-2M8 14h8v7H8z"></path></svg>
+        Print
+      </button>
+    </div>
+  </section>
+
+  <div class="print-heading gr-print-only">
+    <strong>Groceries</strong>
+    <span>{{ business_date }}</span>
+  </div>
+
+  <div class="summary-strip">
+    <span class="status-pill">Status <strong>{{ report.summary.status|upper }}</strong></span>
+    <span>Opening <strong id="opening-value">NPR {{ '%.2f'|format(bank_opening) }}</strong></span>
+    <span>Closing <strong id="closing-value">NPR {{ '%.2f'|format(bank_closing) }}</strong></span>
+  </div>
+
+  <section class="ledger-card" aria-labelledby="grocery-heading">
+    <div class="card-header">
+      <div class="round-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h16l-1.4 11H5.4L4 8Z"></path><path d="M8.5 8V6a3.5 3.5 0 0 1 7 0v2"></path></svg>
+      </div>
+      <h2 id="grocery-heading">Groceries</h2>
+      <span class="card-hint">Daily purchases · Grand Total below rows</span>
+    </div>
+    <div class="table-scroll">
+      <div class="ledger-grid" id="grocery-table" data-kind="grocery" role="table" aria-label="Groceries" style="--cols: 52px minmax(180px, 1.5fr) 150px minmax(180px, 1.5fr) 76px">
+        <div class="grid-row grid-head" role="row">
+          <div class="grid-cell index-cell" role="columnheader">#</div>
+          <div class="grid-cell" role="columnheader">Description</div>
+          <div class="grid-cell amount-column" role="columnheader">Amount (NPR)</div>
+          <div class="grid-cell" role="columnheader">Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+        </div>
+        <div class="grid-body" role="rowgroup">
+          {% if not grocery_rows and not salary_rows and not bank_rows %}
+          <div class="grid-row empty-state"><div class="grid-cell">No entries yet. Add your first item below.</div></div>
+          {% endif %}
+        </div>
+        <form class="quick-add grid-row gr-no-print" data-kind="grocery" role="row" autocomplete="off">
+          <div class="grid-cell index-cell"></div>
+          <div class="grid-cell"><input class="qa-desc" placeholder="Description" aria-label="New grocery description" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New grocery amount" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New grocery remarks" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add grocery row" {{ "" if gr_can_write else "disabled" }}>Add</button></div>
+        </form>
+        <div class="grid-row grand-total-row" role="row">
+          <div class="grid-cell index-cell" role="cell"></div>
+          <div class="grid-cell" role="cell">Grand Total</div>
+          <div class="grid-cell amount-cell total-amount" role="cell">0.00</div>
+          <div class="grid-cell" role="cell"></div>
+          <div class="grid-cell action-cell" role="cell"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="ledger-card" aria-labelledby="salary-heading">
+    <div class="card-header">
+      <div class="round-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v10H3z"></path><path d="M7 7V5h10v2M7 12h6"></path></svg>
+      </div>
+      <h2 id="salary-heading">Salary</h2>
+      <span class="card-hint">Staff payments · Grand Total below rows</span>
+    </div>
+    <div class="table-scroll">
+      <div class="ledger-grid" id="salary-table" data-kind="salary" role="table" aria-label="Salary" style="--cols: 52px minmax(180px, 1.5fr) 150px minmax(180px, 1.5fr) 76px">
+        <div class="grid-row grid-head" role="row">
+          <div class="grid-cell index-cell" role="columnheader">#</div>
+          <div class="grid-cell" role="columnheader">Description</div>
+          <div class="grid-cell amount-column" role="columnheader">Amount (NPR)</div>
+          <div class="grid-cell" role="columnheader">Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+        </div>
+        <div class="grid-body" role="rowgroup">
+          {% if not grocery_rows and not salary_rows and not bank_rows %}
+          <div class="grid-row empty-state"><div class="grid-cell">No entries yet. Add your first item below.</div></div>
+          {% endif %}
+        </div>
+        <form class="quick-add grid-row gr-no-print" data-kind="salary" role="row" autocomplete="off">
+          <div class="grid-cell index-cell"></div>
+          <div class="grid-cell"><input class="qa-desc" placeholder="Description" aria-label="New salary description" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New salary amount" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New salary remarks" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add salary row" {{ "" if gr_can_write else "disabled" }}>Add</button></div>
+        </form>
+        <div class="grid-row grand-total-row" role="row">
+          <div class="grid-cell index-cell" role="cell"></div>
+          <div class="grid-cell" role="cell">Grand Total</div>
+          <div class="grid-cell amount-cell total-amount" role="cell">0.00</div>
+          <div class="grid-cell" role="cell"></div>
+          <div class="grid-cell action-cell" role="cell"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="ledger-card" aria-labelledby="bank-heading">
+    <div class="card-header">
+      <div class="round-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h18L12 3 3 10Z"></path><path d="M5 10v9M10 10v9M14 10v9M19 10v9M3 20h18"></path></svg>
+      </div>
+      <h2 id="bank-heading">Bank Activities</h2>
+      <span class="card-hint">Debit / Credit · running balance</span>
+    </div>
+    <div class="table-scroll">
+      <div class="ledger-grid" id="bank-table" data-kind="bank" role="table" aria-label="Bank Activities" style="--cols: 52px 130px minmax(170px, 1.4fr) 130px 130px 130px minmax(150px, 1.3fr) 92px">
+        <div class="grid-row grid-head" role="row">
+          <div class="grid-cell index-cell" role="columnheader">#</div>
+          <div class="grid-cell" role="columnheader">Date</div>
+          <div class="grid-cell" role="columnheader">Description</div>
+          <div class="grid-cell amount-column" role="columnheader">Debit (NPR)</div>
+          <div class="grid-cell amount-column" role="columnheader">Credit (NPR)</div>
+          <div class="grid-cell amount-column" role="columnheader">Balance (NPR)</div>
+          <div class="grid-cell" role="columnheader">Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+        </div>
+        <div class="grid-body" role="rowgroup">
+          {% if not grocery_rows and not salary_rows and not bank_rows %}
+          <div class="grid-row empty-state"><div class="grid-cell">No entries yet. Add your first item below.</div></div>
+          {% endif %}
+        </div>
+        <form class="quick-add grid-row gr-no-print" data-kind="bank" role="row" autocomplete="off">
+          <div class="grid-cell index-cell"></div>
+          <div class="grid-cell date-cell"><span class="qa-date-label" id="bank-add-date">{{ business_date }}</span></div>
+          <div class="grid-cell"><input class="qa-desc" placeholder="Description" aria-label="New bank activity description" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-debit" inputmode="decimal" placeholder="0.00" aria-label="New bank debit" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-credit" inputmode="decimal" placeholder="0.00" aria-label="New bank credit" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell amount-cell"></div>
+          <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New bank activity remarks" {{ "" if gr_can_write else "disabled" }}></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add bank activity row" {{ "" if gr_can_write else "disabled" }}>Add</button></div>
+        </form>
+        <div class="grid-row grand-total-row" role="row">
+          <div class="grid-cell index-cell" role="cell"></div>
+          <div class="grid-cell date-cell" role="cell"></div>
+          <div class="grid-cell" role="cell">Totals / Closing Balance</div>
+          <div class="grid-cell amount-cell total-debit" role="cell">0.00</div>
+          <div class="grid-cell amount-cell total-credit" role="cell">0.00</div>
+          <div class="grid-cell amount-cell total-closing" role="cell">0.00</div>
+          <div class="grid-cell" role="cell"></div>
+          <div class="grid-cell action-cell" role="cell"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="action-row gr-no-print">
+    <button class="btn btn-danger-ghost" id="reset-btn" type="button" {{ "" if gr_can_write else "disabled" }}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v6h6M20 20v-6h-6M5.5 15a7.5 7.5 0 0 0 12.9 1.7M18.5 9A7.5 7.5 0 0 0 5.6 7.3"></path></svg>
+      Reset
+    </button>
+    {% if is_admin %}
+      {% if report.summary.status != 'closed' %}
+      <form class="inline-form" method="post" action="/income-expenses/close">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="business_date" value="{{ business_date }}">
+        <input type="hidden" name="return_to" value="/groceries?date={{ business_date }}">
+        <button class="btn btn-outline" type="submit">Close Day</button>
+      </form>
+      {% else %}
+      <form class="inline-form reopen-form" method="post" action="/income-expenses/reopen">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="business_date" value="{{ business_date }}">
+        <input type="hidden" name="return_to" value="/groceries?date={{ business_date }}">
+        <label for="reopen-reason">Reopen reason</label>
+        <input id="reopen-reason" name="reason" placeholder="Reason required" aria-label="Reopen reason" required>
+        <button class="btn btn-outline" type="submit">Reopen Day</button>
+      </form>
+      {% endif %}
+    {% endif %}
+    <button class="btn btn-primary" id="save-btn" type="button" {{ "" if gr_can_write else "disabled" }}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5zM8 3v6h8V3M8 21v-7h8v7"></path></svg>
+      Save
+    </button>
+  </div>
+
+  <form id="gr-save-form" method="post" action="/groceries/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="business_date" value="{{ business_date }}">
+    <input type="hidden" name="grocery_rows_json" id="gr-grocery-rows-json" value="[]">
+    <input type="hidden" name="salary_rows_json" id="gr-salary-rows-json" value="[]">
+    <input type="hidden" name="bank_rows_json" id="gr-bank-rows-json" value="[]">
+  </form>
+</div>
+{% endblock %}

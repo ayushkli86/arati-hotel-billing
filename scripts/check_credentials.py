@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
-"""Check the credentials the webapp and the KOT sync use.
+"""Check the webapp credentials.
 
-Reads `.env` (or `--env-file`) and verifies, without printing any secret:
-
-* the Render KOT cloud (`KOT_CLOUD_*`) answers and accepts the login;
-* the hosted/local webapp (`ARATI_WEBSITE_ADMIN_*`) answers and accepts the
-  browser login (form + CSRF, exactly like a person signing in).
+Reads `.env` (or `--env-file`) and verifies, without printing any secret, that
+the hosted/local webapp accepts the browser login.
 
 Usage:
     python scripts/check_credentials.py
-    python scripts/check_credentials.py --cloud
     python scripts/check_credentials.py --webapp --webapp-url http://127.0.0.1:8000
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 import urllib.error
@@ -27,7 +22,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV = ROOT / ".env"
-DEFAULT_CLOUD = "https://arati-kot.onrender.com"
 DEFAULT_WEBAPP = "https://arati-webapp.onrender.com"
 TIMEOUT = 75
 
@@ -80,57 +74,6 @@ def fetch(
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", "replace")
         return error.code, dict(error.headers), body
-
-
-def check_cloud(env: dict[str, str]) -> bool:
-    base = (env.get("KOT_CLOUD_URL") or DEFAULT_CLOUD).rstrip("/")
-    username = env.get("KOT_CLOUD_USERNAME", "")
-    password = env.get("KOT_CLOUD_PASSWORD", "")
-    print(f"\nKOT cloud: {base}")
-    print(f"  username: {username or '(empty)'}  password: {mask(password)}")
-
-    ok = True
-    status, _, _ = fetch(f"{base}/api/health")
-    print(f"  /api/health: {status}")
-    ok &= status == 200
-
-    if not username or not password:
-        print("  login: SKIPPED (KOT_CLOUD_USERNAME/PASSWORD not set)")
-        return False
-
-    payload = json.dumps({"username": username, "password": password}).encode()
-    status, _, body = fetch(
-        f"{base}/api/auth/login",
-        data=payload,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-    )
-    token = ""
-    role = ""
-    if status == 200:
-        try:
-            answer = json.loads(body)
-            token = str(answer.get("access_token") or "")
-            role = str(answer.get("role") or "")
-        except json.JSONDecodeError:
-            pass
-    print(f"  login: {status}  role={role or '?'}  token={mask(token)}")
-    ok &= status == 200 and bool(token)
-
-    if token:
-        status, _, body = fetch(
-            f"{base}/api/tables",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        )
-        detail = ""
-        try:
-            rows = json.loads(body)
-            if isinstance(rows, list):
-                detail = f" ({len(rows)} tables)"
-        except json.JSONDecodeError:
-            detail = ""
-        print(f"  authenticated call /api/tables: {status}{detail}")
-        ok &= status == 200
-    return ok
 
 
 def check_webapp(env: dict[str, str], url: str) -> bool:
@@ -207,7 +150,6 @@ def check_webapp(env: dict[str, str], url: str) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV)
-    parser.add_argument("--cloud", action="store_true", help="check KOT_CLOUD_*")
     parser.add_argument("--webapp", action="store_true", help="check the webapp login")
     parser.add_argument(
         "--webapp-url",
@@ -221,13 +163,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not (args.cloud or args.webapp or args.local):
-        args.cloud = args.webapp = True
+    if not (args.webapp or args.local):
+        args.webapp = True
 
     env = load_env(args.env_file)
     results: list[tuple[str, bool]] = []
-    if args.cloud:
-        results.append(("KOT cloud", check_cloud(env)))
     if args.webapp:
         results.append(
             ("Webapp", check_webapp(env, args.webapp_url or DEFAULT_WEBAPP))

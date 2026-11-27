@@ -6,7 +6,7 @@
 {% set form_values = form_values|default({}) %}
 <div class="space-y-5">
   <div class="flex flex-wrap items-center justify-between gap-3">
-    <div><p class="eyebrow">ADMINISTRATION / ROOMS</p><h1 class="page-title"><span class="room-icon-chip" style="display:inline-flex;justify-content:center;width:2.1rem;height:2.1rem;font-size:1.1rem;margin-right:.55rem;vertical-align:-.55em;background:rgba(212,192,138,.32);color:#8A6A14;"><i class="ph ph-buildings"></i></span>Room inventory</h1><p class="page-subtitle">Add rooms, update rates, or archive rooms while keeping their history.</p></div>
+    <div><p class="eyebrow">ADMINISTRATION / ROOMS</p><h1 class="page-title"><span class="room-icon-chip" style="display:inline-flex;justify-content:center;width:2.1rem;height:2.1rem;font-size:1.1rem;margin-right:.55rem;vertical-align:-.55em;background:rgba(212,192,138,.32);color:#8A6A14;"><i class="ph ph-buildings"></i></span>Room inventory</h1></div>
     <a href="/rooms" class="btn-secondary"><i class="ph ph-arrow-left" style="font-size:.95rem;"></i>Room board</a>
   </div>
   {% if error %}<div role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">{{ error }}</div>{% endif %}

@@ -276,5 +276,25 @@ function roomBoard() {
     }
   };
 }
+
+// Keep room reservation usable when a deployment cannot load the optional
+// HTMX CDN asset. The form itself also has a normal POST fallback.
+document.addEventListener('click', function (event) {
+  const trigger = event.target.closest('[data-reserve-fallback]');
+  if (!trigger || window.htmx) return;
+  event.preventDefault();
+  const target = document.getElementById('modal-root');
+  if (!target) return;
+  target.innerHTML = '<div class="fixed inset-0 z-50 grid place-items-center bg-slate-950/45 p-4"><div class="rounded-xl bg-white p-5 text-sm text-slate-600 shadow-xl">Loading reservation form…</div></div>';
+  fetch(trigger.dataset.reserveFallback, { credentials: 'same-origin', headers: { Accept: 'text/html' } })
+    .then(response => {
+      if (!response.ok) throw new Error('Reservation form unavailable');
+      return response.text();
+    })
+    .then(html => { target.innerHTML = html; })
+    .catch(() => {
+      target.innerHTML = '<div class="fixed inset-0 z-50 grid place-items-center bg-slate-950/45 p-4"><div role="alert" class="rounded-xl bg-white p-5 text-sm text-red-700 shadow-xl">Unable to open the reservation form. Please refresh and try again.</div></div>';
+    });
+});
 </script>
 {% endblock %}

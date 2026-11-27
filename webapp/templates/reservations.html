@@ -5,7 +5,7 @@
 {% block content %}
 <div class="space-y-5">
   <div class="flex flex-wrap items-center justify-between gap-3">
-    <div><p class="eyebrow">FRONT DESK / ROOM OPERATIONS</p><h1 class="page-title"><span class="room-icon-chip" style="display:inline-flex;justify-content:center;width:2.1rem;height:2.1rem;font-size:1.1rem;margin-right:.55rem;vertical-align:-.55em;background:rgba(212,192,138,.32);color:#8A6A14;"><i class="ph ph-calendar-check"></i></span>Reservations</h1><p class="page-subtitle">Bookings, cancellations, and recorded deposits.</p></div>
+    <div><p class="eyebrow">FRONT DESK / ROOM OPERATIONS</p><h1 class="page-title"><span class="room-icon-chip" style="display:inline-flex;justify-content:center;width:2.1rem;height:2.1rem;font-size:1.1rem;margin-right:.55rem;vertical-align:-.55em;background:rgba(212,192,138,.32);color:#8A6A14;"><i class="ph ph-calendar-check"></i></span>Reservations</h1></div>
     <a href="/rooms" class="btn-secondary"><i class="ph ph-arrow-left" style="font-size:.95rem;"></i>Room board</a>
   </div>
   {% if cancelled %}<div role="status" class="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm font-semibold text-emerald-800">Reservation cancelled. Review its recorded deposit and process any refund separately.</div>{% endif %}
@@ -35,10 +35,20 @@
             <td>
               {% if reservation.status == 'confirmed' %}
               <details class="min-w-40">
-                <summary class="cursor-pointer text-xs font-bold text-red-600">Cancel reservation</summary>
+                <summary class="cursor-pointer text-xs font-bold text-slate-700">Manage reservation</summary>
+                <a class="mb-2 block text-xs font-semibold text-slate-700" href="/reservations/{{ reservation.id }}/edit">Edit reservation</a>
                 <form method="post" action="/reservations/{{ reservation.id }}/cancel" class="mt-2 space-y-2" onsubmit="return confirm('Cancel this reservation? Any deposit refund must be recorded separately.')">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <label class="block"><span class="field-label"><i class="ph ph-chat-circle-text"></i>Reason (optional)</span><textarea name="cancel_reason" maxlength="1000" rows="2" class="form-input"></textarea></label>
+                  <label class="block"><span class="field-label"><i class="ph ph-chat-circle-text"></i>Cancellation reason</span><textarea required name="cancel_reason" maxlength="1000" rows="2" class="form-input"></textarea></label>
+                  <button class="btn-danger w-full"><i class="ph ph-x-circle"></i>Confirm cancellation</button>
+                </form>
+              </details>
+              {% elif reservation.status == 'checked_in' %}
+              <details class="min-w-40">
+                <summary class="cursor-pointer text-xs font-bold text-red-600">Cancel check-in</summary>
+                <form method="post" action="/reservations/{{ reservation.id }}/cancel-checkin" class="mt-2 space-y-2" onsubmit="return confirm('Cancel this check-in? The room will be sent for cleaning.')">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <label class="block"><span class="field-label"><i class="ph ph-chat-circle-text"></i>Undo reason</span><textarea required name="cancel_reason" maxlength="1000" rows="2" class="form-input"></textarea></label>
                   <button class="btn-danger w-full"><i class="ph ph-x-circle"></i>Confirm cancellation</button>
                 </form>
               </details>

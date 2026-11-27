@@ -9,6 +9,7 @@ import secrets
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from .models import User, UserSession, utcnow
@@ -112,7 +113,23 @@ def current_user(request: Request, db: Session) -> User:
                 last_seen_at=now,
             )
             db.add(record)
-            db.flush()
+            try:
+                # Persist the first session record before parallel mobile
+                # requests arrive. Without this commit every GET rolls the
+                # insert back, so concurrent KOT calls contend on SQLite.
+                db.commit()
+            except (IntegrityError, OperationalError):
+                # Another request may have created the same session, or SQLite
+                # may be briefly busy. Authentication itself remains valid;
+                # session-ledger persistence is best effort here.
+                db.rollback()
+                record = db.scalar(select(UserSession).where(
+                    UserSession.session_id == session_id,
+                    UserSession.user_id == user_id,
+                    UserSession.revoked_at.is_(None),
+                ))
+                if record is None:
+                    return user
             request.session["_session_record_id"] = record.id
             request.session.modified = True
         db.expunge(record)

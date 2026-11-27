@@ -33,8 +33,9 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
 from sqlalchemy import func, inspect, or_, select, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
+from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -44,7 +45,11 @@ from .money import (
 )
 from .nepali import amount_in_words as amount_in_words_ne, label as source_invoice_label, to_bs
 
-from . import analytics as web_analytics, auth, daily_closing, excel_analysis, models, reporting
+from . import (
+    accounting_export, accounting_service, analytics as web_analytics, auth,
+    daily_closing, excel_analysis, groceries_service, income_service, models, reporting,
+)
+from .accounting_service import AccountingCloseScheduler
 from .database import Base, SessionLocal, engine, get_db
 from .seed_menu import MENU as MENU_ITEMS
 from .models import (
@@ -53,6 +58,9 @@ from .models import (
     User, UserSession,
 )
 from .services import guest_service, invoice_service, payment_service, room_service, stay_service
+from .services.reservation_service import (
+    lock_reservation, lock_room, transition_reservation, transition_stay,
+)
 from zoneinfo import ZoneInfo
 BUSINESS_TZ_LOCAL = ZoneInfo("Asia/Kathmandu")
 
@@ -63,9 +71,6 @@ from .orders import (
 )
 from .services import BUSINESS_TZ, amount_in_words, collect_payment, local_now, money
 from .ui import toast_event, toast_from_request, toast_url
-# Registers the additive ``kot_*`` tables so ``create_all`` in upgrade_database
-# creates them; the poller itself only starts from the lifespan below.
-from .integrations import kot as kot_sync
 
 
 ROOT = Path(__file__).resolve().parent
@@ -274,23 +279,19 @@ async def lifespan(_app: FastAPI):
     }:
         scheduler = daily_closing.DailyCloseScheduler(SessionLocal)
         scheduler.start()
-    # One poller per process, started only when the cloud is configured. A
-    # missing/invalid configuration must never stop the front desk from opening.
-    kot_poller = None
-    if os.getenv("ARATI_WEB_KOT_SYNC", "1").strip().lower() not in {
+    accounting_scheduler = None
+    if os.getenv("ARATI_WEB_ACCOUNTING_CLOSE_ENABLED", "1").strip().lower() not in {
         "0", "false", "no", "off",
     }:
-        try:
-            kot_poller = await kot_sync.start_poller(kot_sync.KotSyncSettings.from_env())
-        except Exception:  # noqa: BLE001 - integration is optional
-            _log.warning("cloud KOT sync could not start", exc_info=True)
+        accounting_scheduler = AccountingCloseScheduler()
+        accounting_scheduler.start()
     try:
         yield
     finally:
         if scheduler is not None:
             scheduler.stop()
-        if kot_poller is not None:
-            await kot_sync.stop_poller()
+        if accounting_scheduler is not None:
+            accounting_scheduler.stop()
 
 
 def upgrade_database(bind=engine) -> None:
@@ -329,6 +330,10 @@ def upgrade_database(bind=engine) -> None:
             "business_date": "VARCHAR(20) NOT NULL DEFAULT ''",
             "created_at": "DATETIME",
             "user_id": "INTEGER REFERENCES users(id)",
+            "idempotency_key": "VARCHAR(80)",
+            "deposit_status": "VARCHAR(30) NOT NULL DEFAULT 'unapplied'",
+            "pre_checkin_room_status": "VARCHAR(30) NOT NULL DEFAULT 'available'",
+            "pre_checkin_housekeeping_status": "VARCHAR(30) NOT NULL DEFAULT 'clean'",
         },
         "stays": {
             "reservation_id": "INTEGER REFERENCES reservations(id)",
@@ -374,6 +379,7 @@ def upgrade_database(bind=engine) -> None:
             "is_draft": "BOOLEAN NOT NULL DEFAULT 0",
             "bill_type": "VARCHAR(30) NOT NULL DEFAULT 'tax'",
             "copy_label": "VARCHAR(80) NOT NULL DEFAULT ''",
+            "checkout_key": "VARCHAR(100)",
             "user_id": "INTEGER REFERENCES users(id)",
         },
         "invoice_items": {
@@ -395,6 +401,7 @@ def upgrade_database(bind=engine) -> None:
         "kots": {
             "room_id": "INTEGER REFERENCES rooms(id)",
             "room_number": "VARCHAR(20) NOT NULL DEFAULT ''",
+            "idempotency_key": "VARCHAR(100)",
             "issued_by_name": "VARCHAR(160) NOT NULL DEFAULT ''",
             "cut_at": "DATETIME",
             "cut_by_id": "INTEGER REFERENCES users(id)",
@@ -402,26 +409,14 @@ def upgrade_database(bind=engine) -> None:
         "room_charges": {
             "kot_id": "INTEGER REFERENCES kots(id)",
         },
-        "kot_orders": {
-            "local_room_id": "INTEGER REFERENCES rooms(id)",
-            "local_stay_id": "INTEGER REFERENCES stays(id)",
-            "local_guest_id": "INTEGER REFERENCES guests(id)",
-            "resolution_status": "VARCHAR(20) NOT NULL DEFAULT 'unresolved'",
-            "resolution_reason": "TEXT NOT NULL DEFAULT ''",
-            "billing_status": "VARCHAR(20) NOT NULL DEFAULT 'pending'",
-            "billed_at": "DATETIME",
-            "menu_issues": "TEXT NOT NULL DEFAULT '[]'",
-        },
-        "kot_order_items": {
-            "local_catalog_item_id": "INTEGER REFERENCES catalog_items(id)",
-            "local_available": "BOOLEAN NOT NULL DEFAULT 1",
-            "price_matches": "BOOLEAN NOT NULL DEFAULT 1",
-        },
         "payments": {
             "invoice_number": "VARCHAR(40) NOT NULL DEFAULT ''",
             "business_date": "VARCHAR(20) NOT NULL DEFAULT ''",
             "created_at": "DATETIME",
             "user_id": "INTEGER REFERENCES users(id)",
+            "entry_type": "VARCHAR(30) NOT NULL DEFAULT 'payment'",
+            "idempotency_key": "VARCHAR(100)",
+            "reversal_of_id": "INTEGER REFERENCES payments(id)",
         },
         "orders": {
             "business_date": "VARCHAR(20) NOT NULL DEFAULT ''",
@@ -479,6 +474,30 @@ def upgrade_database(bind=engine) -> None:
                     f'CREATE INDEX IF NOT EXISTS "ix_{_table}_{_column}" '
                     f'ON "{_table}" ("{_column}")'
                 ))
+        for _table, _column in (
+            ("reservations", "idempotency_key"),
+            ("invoices", "checkout_key"),
+            ("payments", "idempotency_key"),
+            ("payments", "reversal_of_id"),
+            ("kots", "idempotency_key"),
+        ):
+            if _column in {info["name"] for info in inspect(connection).get_columns(_table)}:
+                connection.execute(text(
+                    f'CREATE UNIQUE INDEX IF NOT EXISTS "uq_{_table}_{_column}" '
+                    f'ON "{_table}" ("{_column}") WHERE "{_column}" IS NOT NULL'
+                ))
+        # A previous check-in path created running folios with is_draft=1 but
+        # status=issued. Normalize those rows so they cannot appear as sales.
+        connection.execute(text(
+            "UPDATE invoices SET status = 'draft' "
+            "WHERE is_draft = 1 AND status NOT IN ('draft', 'void')"
+        ))
+
+    try:
+        with Session(bind=bind) as _db:
+            accounting_service.seed_expense_categories(_db)
+    except Exception:
+        _log.warning("expense category seeding skipped", exc_info=True)
 
 
 def _relax_stale_not_null(bind=engine) -> None:
@@ -774,7 +793,7 @@ def check_csrf(request: Request, submitted: str | None) -> None:
 
 
 STAFF_ALLOWED_SECTIONS = (
-    "/dashboard", "/orders", "/billing", "/invoices", "/payments",
+    "/dashboard", "/orders", "/billing", "/invoices", "/payments", "/income-expenses", "/groceries",
     "/menu", "/rooms", "/reservations", "/customers", "/kots", "/mobile", "/kitchen",
     "/password/change",
 )
@@ -829,16 +848,29 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
             selectinload(Invoice.guest), selectinload(Invoice.room)
         ).where(
             Invoice.issue_date >= start, Invoice.issue_date < end,
-            Invoice.status != "void",
+            Invoice.status != "void", Invoice.is_draft.is_(False),
         )).all()
         if not _is_demo_invoice(invoice)
     ]
-    gross = sum(float(invoice.total + invoice.discount_amount) for invoice in sales_invoices)
-    net = sum(float(invoice.total) for invoice in sales_invoices)
-    cash = db.scalar(select(func.coalesce(func.sum(models.Payment.amount), 0)).where(
-        models.Payment.paid_at >= start, models.Payment.paid_at < end,
-        models.Payment.method == "Cash",
-    )) or 0
+    payment_ledger = db.scalars(
+        select(models.Payment).options(selectinload(models.Payment.invoice)).where(
+            models.Payment.paid_at >= start, models.Payment.paid_at < end,
+            models.Payment.entry_type.in_(('payment', 'reversal')),
+        )
+    ).all()
+    payment_ledger = [
+        payment for payment in payment_ledger
+        if payment.invoice is None or not payment.invoice.is_draft
+    ]
+    net = sum((Decimal(str(payment.amount or 0)) for payment in payment_ledger), Decimal('0'))
+    # Dashboard income is the posted payment ledger, including negative
+    # reversal entries, never an issued reservation or unpaid invoice total.
+    gross = net
+    cash = sum(
+        (Decimal(str(payment.amount or 0)) for payment in payment_ledger
+         if payment.method == "Cash"),
+        Decimal('0'),
+    )
     rooms = [room for room in db.scalars(
         select(Room).where(Room.active.is_(True)).order_by(Room.number)
     ).all() if not _is_demo_room(room)]
@@ -852,7 +884,7 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
     room_rows = []
     balances = dict(db.execute(
         select(Invoice.room_id, func.sum(Invoice.balance))
-        .where(Invoice.balance > 0, Invoice.status == "issued", Invoice.room_id.is_not(None))
+        .where(Invoice.balance > 0, Invoice.status == "issued", Invoice.is_draft.is_(False), Invoice.room_id.is_not(None))
         .group_by(Invoice.room_id)
     ).all())
     today = now_local.date()
@@ -883,33 +915,28 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
             or row["checkout_today"]
         ]
 
-    outstanding_candidates = db.scalars(
-        select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room))
-        .where(Invoice.balance > 0, Invoice.status == "issued")
-        .order_by(Invoice.balance.desc(), Invoice.issue_date.desc())
-    ).all()
-    outstanding_candidates = [invoice for invoice in outstanding_candidates if not _is_demo_invoice(invoice)]
-    outstanding = outstanding_candidates[:5]
-    outstanding_total = sum(float(invoice.balance) for invoice in outstanding_candidates)
     recent_candidates = db.scalars(
         select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room))
-        .where(Invoice.status != "void").order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        .where(Invoice.status != "void", Invoice.is_draft.is_(False)).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
         .limit(60)
     ).all()
     recent = [invoice for invoice in recent_candidates if not _is_demo_invoice(invoice)][:10]
     occupied = sum(room.status == "occupied" for room in rooms)
     capacity = len(rooms)
     rate = round(occupied / capacity * 100) if capacity else 0
-    room_revenue = sum(float(inv.total) for inv in sales_invoices if inv.room_id is not None)
+    room_revenue = sum(
+        (Decimal(str(payment.amount or 0)) for payment in payment_ledger
+         if payment.invoice is not None and payment.invoice.room_id is not None),
+        Decimal('0'),
+    )
     checkouts_today = sum(1 for row in room_rows if row["checkout_today"])
     available = sum(room.status == "available" for room in rooms)
     return {
         "business_date": now_local.strftime("%A, %d %B %Y"), "rooms": room_rows,
-        "room_filter": room_filter, "gross": gross, "net": net,
-        "outstanding": outstanding, "outstanding_total": float(outstanding_total),
-        "outstanding_count": len(outstanding_candidates),
-        "recent": recent, "cash_today": float(cash), "invoice_count": len(sales_invoices),
-        "room_revenue": room_revenue, "occupied": occupied, "capacity": capacity,
+        "room_filter": room_filter, "gross": float(gross), "net": float(net),
+        "recent": recent, "cash_today": float(cash),
+        "invoice_count": len({payment.invoice_id for payment in payment_ledger if payment.invoice_id is not None}),
+        "room_revenue": float(room_revenue), "occupied": occupied, "capacity": capacity,
         "occupancy_rate": rate, "available": available,
         "checkouts_today": checkouts_today,
     }
@@ -1225,6 +1252,10 @@ def _room_board_data(db: Session) -> dict:
         .where(Reservation.status == "confirmed")
         .order_by(Reservation.check_in)
     ).all()
+    # Reservation dates are stored as local-naive datetimes. Keep future
+    # bookings visible on the room board instead of treating the room as
+    # available until the check-in date arrives.
+    now_local_naive = now.replace(tzinfo=None)
     stay_by_room = {stay.room_id: stay for stay in stays}
     reservations_by_room = {}
     for reservation in reservations:
@@ -1240,14 +1271,14 @@ def _room_board_data(db: Session) -> dict:
         room_reservations = reservations_by_room.get(room.id, [])
         reservation = next(
             (item for item in room_reservations
-             if item.check_in < day_end and item.check_out > day_start),
+             if item.check_out > now_local_naive),
             room_reservations[0] if room_reservations else None,
         )
         if room.housekeeping_status == "maintenance" or room.status == "maintenance":
             status = "maintenance"
         elif stay:
             status = "occupied"
-        elif reservation and reservation.check_in < day_end and reservation.check_out > day_start:
+        elif reservation and reservation.check_out > now_local_naive:
             status = "reserved"
         elif room.housekeeping_status in {"dirty", "needs_cleaning"} or room.status == "dirty":
             status = "dirty"
@@ -1334,6 +1365,39 @@ def _audit(db: Session, user: User, action: str, entity: str, entity_id: str, de
     ))
 
 
+def _reverse_invoice_payments(db: Session, user: User, invoice: Invoice, reason: str) -> None:
+    """Post one negative ledger row for each original payment, once."""
+    original_payments = db.scalars(select(Payment).where(
+        Payment.invoice_id == invoice.id, Payment.entry_type == "payment",
+    )).all()
+    for payment in original_payments:
+        already_reversed = db.scalar(select(Payment.id).where(
+            Payment.reversal_of_id == payment.id, Payment.entry_type == "reversal",
+        ))
+        if already_reversed:
+            continue
+        now = local_now()
+        db.add(Payment(
+            invoice_id=invoice.id,
+            amount=-abs(Decimal(str(payment.amount))),
+            method=payment.method,
+            paid_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+            received_by=user.username,
+            note=f"Reversal: {reason}",
+            invoice_number=payment.invoice_number,
+            business_date=now.date().isoformat(),
+            user_id=user.id,
+            entry_type="reversal",
+            idempotency_key=f"reversal:payment:{payment.id}:{reason[:20]}",
+            reversal_of_id=payment.id,
+        ))
+    paid = sum((Decimal(str(p.amount)) for p in original_payments), Decimal("0"))
+    if paid:
+        invoice.paid_amount = max(Decimal("0"), Decimal(str(invoice.paid_amount)) - paid)
+        invoice.balance = Decimal(str(invoice.total)) - Decimal(str(invoice.paid_amount))
+        invoice.status = "paid" if invoice.balance <= 0 else "issued"
+
+
 MAX_MONEY_INPUT = Decimal("100000000")  # 10 crore ceiling per field
 MAX_QUANTITY_INPUT = Decimal("10000")
 
@@ -1401,7 +1465,7 @@ def _stay_folio(db: Session, stay: Stay) -> dict:
 @app.get("/rooms/{room_id}/checkin", response_class=HTMLResponse)
 def room_checkin_modal(request: Request, room_id: int, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
-    room = db.get(Room, room_id)
+    room = lock_room(db, room_id)
     room_row = next(
         (row for row in _room_board_data(db)["room_rows"] if row["room"].id == room_id), None
     )
@@ -1411,7 +1475,7 @@ def room_checkin_modal(request: Request, room_id: int, db: Session = Depends(get
     reservation = db.scalar(select(Reservation).options(selectinload(Reservation.guest)).where(
         Reservation.room_id == room.id, Reservation.status == "confirmed",
         Reservation.check_in < end, Reservation.check_out > start,
-    ).order_by(Reservation.check_in))
+    ).order_by(Reservation.check_in).with_for_update())
     return render(request, "partials/room_checkin_modal.html", db, {
         "room": room, "reservation": reservation,
         "guests": db.scalars(select(Guest).order_by(Guest.name)).all(),
@@ -1442,7 +1506,7 @@ def room_checkin_modal(request: Request, room_id: int, db: Session = Depends(get
 async def room_checkin(request: Request, room_id: int, db: Session = Depends(get_db)):
     user = user_or_redirect(request, db)
     form = await request.form()
-    room = db.get(Room, room_id)
+    room = lock_room(db, room_id)
     if not room:
         raise HTTPException(404, "Room not found.")
 
@@ -1450,7 +1514,7 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
     reservation = db.scalar(select(Reservation).options(selectinload(Reservation.guest)).where(
         Reservation.room_id == room.id, Reservation.status == "confirmed",
         Reservation.check_in < end, Reservation.check_out > start,
-    ).order_by(Reservation.check_in))
+    ).order_by(Reservation.check_in).with_for_update())
     guests = db.scalars(select(Guest).order_by(Guest.name)).all()
 
     try:
@@ -1510,7 +1574,9 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
         if check_out is None and reservation:
             check_out = reservation.check_out
         if reservation:
-            reservation.status = "checked_in"
+            reservation.pre_checkin_room_status = room.status
+            reservation.pre_checkin_housekeeping_status = room.housekeeping_status
+            transition_reservation(db, user, reservation, "checked_in", reason="Guest checked in")
 
         rate_raw = room.nightly_rate
         if reservation and reservation.nightly_rate > 0:
@@ -1523,6 +1589,7 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
         stay = Stay(
             room_id=room.id,
             guest_id=guest.id,
+            reservation_id=reservation.id if reservation else None,
             check_in=check_in,
             check_out=None,
             expected_checkout=check_out,
@@ -1549,16 +1616,6 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
 
         room.status = "occupied"
         room.housekeeping_status = "clean"
-
-        settings = _billing_settings(db)
-        invoice_service.get_or_create_draft_invoice(
-            db,
-            guest_id=guest.id,
-            stay_id=stay.id,
-            room_id=room.id,
-            user_id=user.id,
-            settings=settings,
-        )
 
         db.commit()
         return _room_action_response(f'Room {room.number} checked in to {(guest.full_name or guest.name)}.')
@@ -1683,36 +1740,17 @@ def room_checkout_modal(request: Request, room_id: int, db: Session = Depends(ge
     
     stay = row["stay"]
     
-    # Find all active stays for this guest
-    guest_stays = _get_guest_active_stays(db, stay.guest_id) if stay.guest_id else [stay]
-    is_multi_room = len(guest_stays) > 1
-    
-    # Combine folios for all rooms
-    combined_folio = _combine_guest_folios(db, guest_stays)
-    
-    # Check if any stay has an existing invoice
-    invoiced = None
-    if stay.invoice_number:
-        invoiced = db.scalar(
-            select(Invoice).where(Invoice.invoice_number == stay.invoice_number)
+    invoiced = db.scalar(
+        select(Invoice).where(
+            Invoice.invoice_number == stay.invoice_number,
+            Invoice.status != "void",
         )
-    # Also check other stays
-    if not invoiced:
-        for s in guest_stays:
-            if s.invoice_number and s.invoice_number != stay.invoice_number:
-                invoiced = db.scalar(
-                    select(Invoice).where(Invoice.invoice_number == s.invoice_number)
-                )
-                if invoiced:
-                    break
+    ) if stay.invoice_number else None
     
     return render(request, "partials/room_checkout_modal.html", db, {
         "row": row,
-        "folio": combined_folio,
         "payment_methods": _payment_methods(db),
         "invoiced_invoice": invoiced,
-        "is_multi_room": is_multi_room,
-        "guest_stays": guest_stays,
     })
 
 
@@ -1723,35 +1761,30 @@ def room_checkout(
     db: Session = Depends(get_db),
 ):
     user = user_or_redirect(request, db)
+    invoiced_invoice = None
     try:
         check_csrf(request, csrf_token)
-        room = db.get(Room, room_id)
-        stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in"))
+        room = lock_room(db, room_id)
+        stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in").with_for_update())
         if not room or not stay:
+            completed = db.scalar(
+                select(Invoice).where(Invoice.checkout_key == f"checkout:room:{room_id}")
+            )
+            if completed is not None:
+                return _room_action_response(
+                    f"Room {room.number} was already checked out; receipt {completed.invoice_number} was kept.",
+                    "info",
+                )
             raise ValueError("No active stay found for this room.")
         
-        # Find all active stays for this guest
-        guest_stays = _get_guest_active_stays(db, stay.guest_id) if stay.guest_id else [stay]
-        is_multi_room = len(guest_stays) > 1
-        
-        # Check if any stay has an existing invoice
-        invoiced_invoice = None
-        for s in guest_stays:
-            if s.invoice_number:
-                invoiced_invoice = db.scalar(
-                    select(Invoice).where(Invoice.invoice_number == s.invoice_number)
-                )
-                if invoiced_invoice:
-                    break
-            if invoiced_invoice:
-                break
-        
-        if invoiced_invoice is not None:
-            # If there's an existing invoice, we need to handle carefully
-            # For now, just check out the single room that triggered this
-            # (multi-room with existing invoices is complex)
-            if is_multi_room:
-                raise ValueError("Cannot check out multiple rooms when one has an existing receipt. Check out rooms individually.")
+        invoiced_invoice = db.scalar(
+            select(Invoice).where(
+                Invoice.invoice_number == stay.invoice_number,
+                Invoice.status != "void",
+            )
+        ) if stay.invoice_number else None
+        if invoiced_invoice is None:
+            raise ValueError("Cut and issue the room receipt before checking out this stay.")
         
         try:
             paid_value = Decimal(amount_paid or "0")
@@ -1762,165 +1795,51 @@ def room_checkout(
         if payment_method not in _payment_methods(db):
             raise ValueError("Choose a valid payment method.")
         
-        # Combine folios for all stays
-        combined_folio = _combine_guest_folios(db, guest_stays)
-        
-        if invoiced_invoice is not None:
-            balance = (
-                Decimal(str(invoiced_invoice.balance)) if invoiced_invoice.balance is not None
-                else Decimal("0.00")
-            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if paid_value > balance:
-                raise ValueError(
-                    f"Amount received cannot exceed the outstanding invoice balance of {balance}."
-                )
-        else:
-            totals = compute_totals(
-                combined_folio["lines"],
-                service_charge_rate=combined_folio["totals"].service_charge_rate,
-                vat_rate=combined_folio["totals"].vat_rate,
-                paid=float(paid_value),
-                bill_type="tax",
+        balance = (
+            Decimal(str(invoiced_invoice.balance)) if invoiced_invoice.balance is not None
+            else Decimal("0.00")
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if paid_value > balance:
+            raise ValueError(
+                f"Amount received cannot exceed the outstanding invoice balance of {balance}."
             )
-            if paid_value > Decimal(str(totals.total)):
-                raise ValueError("Amount received cannot exceed the folio total.")
         
         if stay.guest_id is None or db.get(Guest, stay.guest_id) is None:
             raise ValueError("The active stay has no valid guest record.")
         guest = db.get(Guest, stay.guest_id)
         now = local_now()
         issue_date = now.astimezone(timezone.utc).replace(tzinfo=None)
-        settings = _billing_settings(db)
-        
-        if invoiced_invoice is None:
-            # Create single invoice for all rooms
-            invoice = Invoice(
-                is_draft=False,
-                invoice_number=_next_billing_number(db), guest_id=guest.id, room_id=room.id,
-                stay_id=stay.id, issue_date=issue_date,
-                subtotal=Decimal(str(totals.subtotal)),
-                item_discount=Decimal(str(totals.item_discount)),
-                discount_amount=Decimal(str(totals.discount)),
-                net_subtotal=Decimal(str(totals.net_subtotal)),
-                taxable_net=Decimal(str(totals.taxable_net)),
-                service_charge_rate=Decimal(str(totals.service_charge_rate)),
-                service_charge=Decimal(str(totals.service_charge)),
-                vat_rate=Decimal(str(totals.vat_rate)),
-                vat_amount=Decimal(str(totals.vat)),
-                total=Decimal(str(totals.total)),
-                paid_amount=Decimal(str(totals.paid)),
-                balance=Decimal(str(totals.balance)),
-                status="paid" if totals.balance == 0 else "issued",
-                invoice_type="Tax Invoice", bill_type="tax",
-                language=settings.get("invoice_language", "en"),
-                copy_type=settings.get("invoice_copy", "Customer Copy"),
-                payment_terms=settings.get("payment_terms", "Payment due on presentation."),
-                notes=f"Combined folio for {len(guest_stays)} room(s)" if is_multi_room else f"Room {room.number} folio",
-                payment_method=payment_method,
-                prepared_by=user.username, guest_name=stay.guest_name or guest.name,
-                guest_phone=stay.guest_phone or guest.phone,
-                guest_address=stay.guest_address or guest.address,
-                guest_pan=stay.guest_pan or guest.pan_vat_number,
-                room_number=room.number, bill_date=now.date().isoformat(),
-                nights=combined_folio["nights"], check_in=stay.check_in,
-                check_out=stay.expected_checkout or stay.check_out, user_id=user.id,
-            )
-            invoice.guest = guest
-            for line in combined_folio["lines"]:
-                line_vat = compute_totals(
-                    [line], service_charge_rate=0,
-                    vat_rate=totals.vat_rate, bill_type="tax",
-                ).vat
-                invoice.items.append(InvoiceItem(
-                    description=line.description, quantity=line.qty, rate=line.unit_price,
-                    amount=Decimal(str(line.total + line_vat)),
-                    vat_amount=Decimal(str(line_vat)), category=line.category,
-                    taxable=line.taxable, unit=line.unit,
-                ))
-                db.add(invoice)
-                db.flush()
-            
-            # Check out ALL stays for this guest
-            for s in guest_stays:
-                s.status = "checked_out"
-                s.check_out = issue_date
-                s.nights = next(
-                    (stay_nights for stay_nights in [combined_folio["nights"]] if s == guest_stays[0]),
-                    0
-                )
-                # Calculate nights for this specific stay
-                dep = s.expected_checkout or s.check_out
-                s_nights = 1
-                if dep:
-                    s_nights = max(1, (_business_date(dep) - _business_date(s.check_in)).days)
-                s_nights += sum(
-                    1 for charge in combined_folio["charges"]
-                    if charge.stay_id == s.id and charge.category == "room" and charge.description.startswith("Extra night")
-                )
-                s.nights = s_nights
-                s.invoice_number = invoice.invoice_number
-                s.room_number = db.get(Room, s.room_id).number if db.get(Room, s.room_id) else ""
-                
-                # Mark room as dirty
-                r = db.get(Room, s.room_id)
-                if r:
-                    r.status = "dirty"
-                    r.housekeeping_status = "dirty"
-                
-                # Update reservation if exists
-                if s.reservation_id:
-                    reservation = db.get(Reservation, s.reservation_id)
-                    if reservation and reservation.status == "checked_in":
-                        reservation.status = "checked_out"
-            
-            # Link all charges to the invoice
-            for charge in combined_folio["charges"]:
-                charge.invoice_number = invoice.invoice_number
-            
-            if totals.paid > 0:
-                db.add(Payment(
-                    invoice=invoice, amount=Decimal(str(totals.paid)),
-                    method=payment_method, received_by=user.username,
-                    note=f"Checkout {len(guest_stays)} room(s) for {guest.name}",
-                    invoice_number=invoice.invoice_number,
-                    business_date=now.date().isoformat(), user_id=user.id,
-                ))
-        else:
-            # Existing invoice case - just check out this one room
-            stay = guest_stays[0]
-            stay.status = "checked_out"
-            stay.check_out = issue_date
-            stay.nights = combined_folio["nights"]
-            room.status = "dirty"
-            room.housekeeping_status = "dirty"
-            if stay.reservation_id:
-                reservation = db.get(Reservation, stay.reservation_id)
-                if reservation and reservation.status == "checked_in":
-                    reservation.status = "checked_out"
-            if paid_value > 0:
-                invoiced_invoice.paid_amount = (
-                    Decimal(str(invoiced_invoice.paid_amount)) + paid_value
-                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                invoiced_invoice.balance = (
-                    Decimal(str(invoiced_invoice.total)) - Decimal(str(invoiced_invoice.paid_amount))
-                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                invoiced_invoice.status = "paid" if invoiced_invoice.balance <= 0 else "issued"
-                db.add(Payment(
-                    invoice=invoiced_invoice, amount=paid_value,
-                    method=payment_method, received_by=user.username,
-                    note=f"Balance settled at Room {room.number} checkout",
-                    invoice_number=invoiced_invoice.invoice_number,
-                    business_date=now.date().isoformat(), user_id=user.id,
-                ))
+        transition_stay(db, user, stay, "checked_out", reason="Checkout completed")
+        stay.check_out = issue_date
+        stay.nights = max(1, (_business_date(stay.expected_checkout or issue_date) - _business_date(stay.check_in)).days)
+        room.status = "dirty"
+        room.housekeeping_status = "dirty"
+        if stay.reservation_id:
+            reservation = db.get(Reservation, stay.reservation_id)
+            if reservation:
+                transition_reservation(db, user, reservation, "checked_out", reason="Checkout completed")
+        if paid_value > 0:
+            invoiced_invoice.paid_amount = (
+                Decimal(str(invoiced_invoice.paid_amount)) + paid_value
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            invoiced_invoice.balance = (
+                Decimal(str(invoiced_invoice.total)) - Decimal(str(invoiced_invoice.paid_amount))
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            invoiced_invoice.status = "paid" if invoiced_invoice.balance <= 0 else "issued"
+            db.add(Payment(
+                invoice=invoiced_invoice, amount=paid_value,
+                method=payment_method, received_by=user.username,
+                note=f"Balance settled at Room {room.number} checkout",
+                invoice_number=invoiced_invoice.invoice_number,
+                business_date=now.date().isoformat(), user_id=user.id,
+                entry_type="payment", idempotency_key=f"checkout:{stay.id}:payment",
+            ))
         
         _audit(db, user, "stay.check_out", "stay", str(stay.id),
-               f"checked out {len(guest_stays)} room(s) for {guest.name}, invoiced as {invoice.invoice_number if invoiced_invoice is None else invoiced_invoice.invoice_number}")
+               f"checked out room {room.number} for {guest.name}, settled against {invoiced_invoice.invoice_number}")
         db.commit()
         
-        if is_multi_room:
-            return _room_action_response(f'Checked out {len(guest_stays)} rooms for {guest.name}. Combined invoice: {invoice.invoice_number if invoiced_invoice is None else invoiced_invoice.invoice_number}.')
-        else:
-            return _room_action_response(f'Room {room.number} checked out.' if not invoiced_invoice else f'Room {room.number} settled against {invoiced_invoice.invoice_number}.')
+        return _room_action_response(f'Room {room.number} checked out and settled against {invoiced_invoice.invoice_number}.')
     
     except HTTPException as exc:
         db.rollback()
@@ -1929,15 +1848,11 @@ def room_checkout(
         error_msg = exc.detail
         row = next((r for r in _room_board_data(db)["room_rows"] if r["room"].id == room_id), None)
         if row and row["stay"]:
-            guest_stays = _get_guest_active_stays(db, row["stay"].guest_id) if row["stay"].guest_id else [row["stay"]]
-            combined_folio = _combine_guest_folios(db, guest_stays)
             return render(request, "partials/room_checkout_modal.html", db, {
-                "row": row, "folio": combined_folio, "error": error_msg,
+                "row": row, "error": error_msg,
                 "payment_methods": _payment_methods(db),
                 "payment_method_val": payment_method,
                 "invoiced_invoice": invoiced_invoice,
-                "is_multi_room": len(guest_stays) > 1,
-                "guest_stays": guest_stays,
             }, status_code=200)
         raise
     except ValueError as exc:
@@ -1946,7 +1861,7 @@ def room_checkout(
         row = next((r for r in _room_board_data(db)["room_rows"] if r["room"].id == room_id), None)
         if row and row["stay"]:
             return render(request, "partials/room_checkout_modal.html", db, {
-                "row": row, "folio": _stay_folio(db, row["stay"]), "error": error_msg,
+                "row": row, "error": error_msg,
                 "payment_methods": _payment_methods(db),
                 "payment_method_val": payment_method,
                 "invoiced_invoice": invoiced_invoice,
@@ -2440,6 +2355,7 @@ def room_reserve_modal(request: Request, room_id: int, db: Session = Depends(get
         "room": room, "guests": db.scalars(
             select(Guest).where(Guest.active.is_(True)).order_by(Guest.name)
         ).all(),
+        "idempotency_key": secrets.token_urlsafe(24),
         "checkin_local": (local_now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
         "checkout_local": (local_now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
     })
@@ -2449,7 +2365,13 @@ def room_reserve_modal(request: Request, room_id: int, db: Session = Depends(get
 async def room_reserve(request: Request, room_id: int, db: Session = Depends(get_db)):
     user = user_or_redirect(request, db)
     form = await request.form()
-    room = db.get(Room, room_id)
+    check_csrf(request, str(form.get("csrf_token", "")))
+    idempotency_key = str(form.get("idempotency_key", "")).strip()[:80]
+    if idempotency_key:
+        existing = db.scalar(select(Reservation).where(Reservation.idempotency_key == idempotency_key))
+        if existing is not None:
+            return _room_action_response(f"Reservation already created for room {existing.room_number or room_id}.", "info")
+    room = lock_room(db, room_id)
     if not room:
         raise HTTPException(404, "Room not found.")
     guests = db.scalars(
@@ -2457,7 +2379,6 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
     ).all()
 
     try:
-        check_csrf(request, str(form.get("csrf_token", "")))
         if (
             not room.active
             or room.status in {"dirty", "maintenance"}
@@ -2478,11 +2399,21 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
             if not name:
                 raise ValueError("Enter a guest name to reserve this room.")
             guest = Guest(
-                name=name, phone=phone, email=email, address=address,
+                # Blank phone values must be NULL: phone is unique, and an
+                # empty string would make every phone-less guest collide.
+                name=name, phone=phone or None, email=email, address=address,
                 created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
             )
             db.add(guest)
-            db.flush()
+            try:
+                db.flush()
+            except IntegrityError as exc:
+                db.rollback()
+                if phone:
+                    raise ValueError(
+                        "A guest with this phone number already exists. Select that guest instead."
+                    ) from exc
+                raise
         elif email:
             guest.email = email
         check_in = _parse_local_datetime(str(form.get("check_in", "")), "check-in")
@@ -2536,6 +2467,7 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
             source="front desk",
             notes=notes,
             status="confirmed",
+            idempotency_key=idempotency_key or None,
             business_date=_business_date(local_now().astimezone(timezone.utc).replace(tzinfo=None)).isoformat(),
             created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
             user_id=user.id,
@@ -2547,12 +2479,23 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
             f"{guest.name} · {check_in.isoformat()} to {check_out.isoformat()}",
         )
         db.commit()
-        return _room_action_response(f'Reservation created for room {room.number}.')
+        message = f'Reservation created for room {room.number}.'
+        if request.headers.get("HX-Request", "").lower() == "true":
+            return _room_action_response(message)
+        return RedirectResponse(toast_url("/rooms", message, "success"), status_code=303)
+    except IntegrityError as exc:
+        db.rollback()
+        if idempotency_key:
+            existing = db.scalar(select(Reservation).where(Reservation.idempotency_key == idempotency_key))
+            if existing is not None:
+                return _room_action_response(f"Reservation already created for room {existing.room_number or room_id}.", "info")
+        raise HTTPException(409, "This reservation could not be saved because the room or guest data changed. Please retry.") from exc
     except (HTTPException, ValueError, InvalidOperation) as exc:
         db.rollback()
         error_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
         return render(request, "partials/room_reserve_modal.html", db, {
             "room": room, "guests": guests,
+            "idempotency_key": idempotency_key or secrets.token_urlsafe(24),
             "checkin_local": str(form.get("check_in", "")) or (local_now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
             "checkout_local": str(form.get("check_out", "")) or (local_now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
             "error": error_msg,
@@ -2563,6 +2506,107 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
             "selected_guest_id": str(form.get("guest_id", "")),
             "rate_val": str(form.get("nightly_rate", "")),
             "deposit_val": str(form.get("deposit", "")),
+            "notes_val": str(form.get("notes", "")),
+        }, status_code=200)
+
+
+@app.get("/reservations/{reservation_id}/edit", response_class=HTMLResponse)
+def reservation_edit_modal(request: Request, reservation_id: int, db: Session = Depends(get_db)):
+    user_or_redirect(request, db)
+    reservation = db.get(Reservation, reservation_id)
+    if reservation is None:
+        raise HTTPException(404, "Reservation not found.")
+    if reservation.status != "confirmed":
+        raise HTTPException(409, "Only reserved bookings can be edited.")
+    room = db.get(Room, reservation.room_id)
+    if room is None:
+        raise HTTPException(404, "Reservation room not found.")
+    return render(request, "partials/room_reserve_modal.html", db, {
+        "room": room,
+        "guests": db.scalars(select(Guest).where(Guest.active.is_(True)).order_by(Guest.name)).all(),
+        "reservation_form_title": "Edit reservation",
+        "reservation_form_action": f"/reservations/{reservation.id}/edit",
+        "idempotency_key": "",
+        "selected_guest_id": str(reservation.guest_id or ""),
+        "guest_name_val": reservation.guest_name,
+        "phone_val": reservation.guest_phone,
+        "email_val": reservation.guest_email,
+        "address_val": reservation.guest_address,
+        "checkin_local": local_datetime(reservation.check_in, "%Y-%m-%dT%H:%M"),
+        "checkout_local": local_datetime(reservation.check_out, "%Y-%m-%dT%H:%M"),
+        "rate_val": str(reservation.nightly_rate),
+        "deposit_val": str(reservation.deposit),
+        "notes_val": reservation.notes,
+    })
+
+
+@app.post("/reservations/{reservation_id}/edit")
+async def reservation_edit(request: Request, reservation_id: int, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    reservation = lock_reservation(db, reservation_id)
+    if reservation is None:
+        raise HTTPException(404, "Reservation not found.")
+    room = lock_room(db, reservation.room_id)
+    guests = db.scalars(select(Guest).where(Guest.active.is_(True)).order_by(Guest.name)).all()
+    try:
+        check_csrf(request, str(form.get("csrf_token", "")))
+        if reservation.status != "confirmed":
+            raise ValueError("Only reserved bookings can be edited.")
+        if room is None or not room.active:
+            raise ValueError("The reservation room is no longer active.")
+        guest_id = str(form.get("guest_id", "")).strip()
+        guest = _guest_from_form(db, guest_id)
+        name = str(form.get("guest_name", "")).strip()
+        if guest is None and not name:
+            raise ValueError("Enter a guest name to reserve this room.")
+        if guest is None:
+            guest = Guest(name=name, phone=str(form.get("phone", "")).strip() or None,
+                          email=str(form.get("email", "")).strip(), address=str(form.get("address", "")).strip(),
+                          created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None))
+            db.add(guest)
+            db.flush()
+        check_in = _parse_local_datetime(str(form.get("check_in", "")), "check-in")
+        check_out = _parse_local_datetime(str(form.get("check_out", "")), "check-out")
+        if check_out <= check_in:
+            raise ValueError("Expected check-out must be after check-in.")
+        overlap = db.scalar(select(Reservation.id).where(
+            Reservation.room_id == room.id, Reservation.id != reservation.id,
+            Reservation.status.in_(("confirmed", "checked_in")),
+            Reservation.check_in < check_out, Reservation.check_out > check_in,
+        ).limit(1))
+        if overlap is not None:
+            raise ValueError("The requested dates overlap another reservation.")
+        rate = Decimal(str(form.get("nightly_rate", "") or room.nightly_rate)).quantize(Decimal("0.01"))
+        deposit = Decimal(str(form.get("deposit", "0") or "0")).quantize(Decimal("0.01"))
+        if rate < 0 or deposit < 0:
+            raise ValueError("Nightly rate and deposit must be non-negative.")
+        reservation.guest_id = guest.id
+        reservation.guest_name = name or guest.name
+        reservation.guest_phone = str(form.get("phone", "")).strip() or (guest.phone or "")
+        reservation.guest_email = str(form.get("email", "")).strip() or (guest.email or "")
+        reservation.guest_address = str(form.get("address", "")).strip() or (guest.address or "")
+        reservation.check_in = check_in
+        reservation.check_out = check_out
+        reservation.nightly_rate = rate
+        reservation.deposit = deposit
+        reservation.notes = str(form.get("notes", "")).strip()[:1000]
+        if reservation.deposit_status == "forfeited" and deposit > 0:
+            reservation.deposit_status = "unapplied"
+        _audit(db, user, "reservation.edit", "reservation", str(reservation.id), "reservation details updated")
+        db.commit()
+        return _room_action_response(f"Reservation for room {room.number} updated.")
+    except (HTTPException, ValueError, InvalidOperation, IntegrityError) as exc:
+        db.rollback()
+        return render(request, "partials/room_reserve_modal.html", db, {
+            "room": room, "guests": guests, "error": str(getattr(exc, "detail", exc)),
+            "reservation_form_title": "Edit reservation",
+            "reservation_form_action": f"/reservations/{reservation.id}/edit",
+            "idempotency_key": "", "selected_guest_id": str(form.get("guest_id", "")),
+            "guest_name_val": str(form.get("guest_name", "")), "phone_val": str(form.get("phone", "")),
+            "email_val": str(form.get("email", "")), "address_val": str(form.get("address", "")),
+            "checkin_local": str(form.get("check_in", "")), "checkout_local": str(form.get("check_out", "")),
+            "rate_val": str(form.get("nightly_rate", "")), "deposit_val": str(form.get("deposit", "")),
             "notes_val": str(form.get("notes", "")),
         }, status_code=200)
 
@@ -2622,17 +2666,30 @@ async def reservation_cancel(
     user = user_or_redirect(request, db)
     form = await request.form()
     check_csrf(request, str(form.get("csrf_token", "")))
-    reservation = db.get(Reservation, reservation_id)
+    reservation = lock_reservation(db, reservation_id)
     if reservation is None:
         raise HTTPException(404, "Reservation not found.")
+    if reservation.status == "cancelled":
+        return RedirectResponse(toast_url("/reservations?status=all&cancelled=1", "Reservation was already cancelled.", "info"), status_code=303)
     if reservation.status != "confirmed":
-        raise HTTPException(409, "Only confirmed reservations can be cancelled.")
+        raise HTTPException(409, "Only reserved bookings can be cancelled.")
     reason = str(form.get("cancel_reason", "")).strip()
+    if not reason:
+        raise HTTPException(422, "A cancellation reason is required.")
     if len(reason) > 1000:
         raise HTTPException(422, "Cancellation reason must be 1,000 characters or fewer.")
-    reservation.status = "cancelled"
-    reservation.cancel_reason = reason
-    room = db.get(Room, reservation.room_id) if reservation.room_id is not None else None
+    room = lock_room(db, reservation.room_id)
+    transition_reservation(db, user, reservation, "cancelled", reason=reason)
+    if reservation.deposit > 0 and reservation.deposit_status != "forfeited":
+        reservation.deposit_status = "forfeited"
+        now = local_now()
+        db.add(Refund(
+            invoice_id=None, invoice_number="", kind="deposit_forfeiture", method="N/A",
+            amount=reservation.deposit, reason=f"Deposit forfeited: {reason}",
+            refunded_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+            business_date=now.date().isoformat(), user_id=user.id,
+            created_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+        ))
     if room is not None and room.status == "reserved":
         remaining_reservation = db.scalar(select(Reservation.id).where(
             Reservation.room_id == room.id,
@@ -2641,13 +2698,102 @@ async def reservation_cancel(
         ).limit(1))
         if remaining_reservation is None:
             room.status = "available"
-    _audit(
-        db, user, "reservation.cancel", "reservation", str(reservation.id),
-        f"{reservation.guest_name} · deposit {money(reservation.deposit)} · "
-        f"{reason or 'no reason given'}",
-    )
+    _audit(db, user, "reservation.cancel", "reservation", str(reservation.id),
+           f"{reservation.guest_name} · deposit {money(reservation.deposit)} forfeited · {reason}")
     db.commit()
     return RedirectResponse(toast_url("/reservations?status=all&cancelled=1", "Reservation cancelled.", "warning"), status_code=303)
+
+
+@app.post("/reservations/{reservation_id}/cancel-checkin")
+async def reservation_cancel_checkin(
+    request: Request, reservation_id: int, db: Session = Depends(get_db),
+):
+    """Undo an active reservation check-in without creating revenue."""
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    reservation = lock_reservation(db, reservation_id)
+    if reservation is None:
+        raise HTTPException(404, "Reservation not found.")
+    if reservation.status == "confirmed":
+        return RedirectResponse(toast_url("/reservations?status=confirmed", "Check-in was already undone.", "info"), status_code=303)
+    if reservation.status != "checked_in":
+        raise HTTPException(409, "Only checked-in reservations can be undone.")
+    reason = str(form.get("cancel_reason", "")).strip()
+    if not reason:
+        raise HTTPException(422, "A reason is required to undo check-in.")
+
+    stay = db.scalar(select(Stay).where(Stay.reservation_id == reservation.id, Stay.status == "checked_in"))
+    if stay is None:
+        raise HTTPException(409, "No active check-in is linked to this reservation.")
+
+    room = lock_room(db, stay.room_id)
+    invoice = db.scalar(select(Invoice).where(Invoice.stay_id == stay.id, Invoice.status != "void"))
+    if invoice is not None:
+        _reverse_invoice_payments(db, user, invoice, reason)
+        if invoice.is_draft or invoice.status == "draft":
+            db.delete(invoice)
+        else:
+            invoice.status = "void"
+
+    transition_stay(db, user, stay, "cancelled", reason=reason)
+    stay.check_out = local_now().astimezone(timezone.utc).replace(tzinfo=None)
+    transition_reservation(db, user, reservation, "confirmed", reason=reason)
+    if room is not None:
+        room.status = reservation.pre_checkin_room_status or "available"
+        room.housekeeping_status = reservation.pre_checkin_housekeeping_status or "clean"
+    reservation.cancel_reason = reason
+    _audit(db, user, "reservation.undo_checkin", "reservation", str(reservation.id), reason)
+    db.commit()
+    return RedirectResponse(
+        toast_url("/reservations?status=confirmed", "Check-in undone; reservation restored.", "warning"),
+        status_code=303,
+    )
+
+
+@app.post("/rooms/{room_id}/cancel-checkin")
+async def room_cancel_checkin(
+    request: Request, room_id: int, db: Session = Depends(get_db),
+):
+    """Cancel a walk-in or reserved active check-in from the room board."""
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    room = db.get(Room, room_id)
+    stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in"))
+    if room is None or stay is None:
+        return RedirectResponse(toast_url("/rooms", "Check-in was already undone.", "info"), status_code=303)
+    reason = str(form.get("cancel_reason", "")).strip()
+    if not reason:
+        raise HTTPException(422, "A reason is required to undo check-in.")
+    invoice = db.scalar(select(Invoice).where(Invoice.stay_id == stay.id, Invoice.status != "void"))
+    if invoice is not None:
+        _reverse_invoice_payments(db, user, invoice, reason)
+        if invoice.is_draft or invoice.status == "draft":
+            db.delete(invoice)
+        else:
+            invoice.status = "void"
+    transition_stay(db, user, stay, "cancelled", reason=reason)
+    stay.check_out = local_now().astimezone(timezone.utc).replace(tzinfo=None)
+    if stay.reservation_id:
+        reservation = lock_reservation(db, stay.reservation_id)
+        if reservation and reservation.status == "checked_in":
+            transition_reservation(db, user, reservation, "confirmed", reason=reason)
+            room.status = reservation.pre_checkin_room_status or "available"
+            room.housekeeping_status = reservation.pre_checkin_housekeeping_status or "clean"
+            reservation.cancel_reason = reason
+        else:
+            room.status = "available"
+            room.housekeeping_status = "clean"
+    else:
+        room.status = "available"
+        room.housekeeping_status = "clean"
+    _audit(db, user, "stay.undo_checkin", "stay", str(stay.id), reason)
+    db.commit()
+    return RedirectResponse(
+        toast_url("/rooms", "Check-in undone; room restored.", "warning"),
+        status_code=303,
+    )
 
 
 def _orders_context(
@@ -4048,6 +4194,11 @@ async def kots_api_save(request: Request, db: Session = Depends(get_db)):
     if not isinstance(payload, dict):
         raise HTTPException(422, "Invalid KOT payload.")
     check_csrf(request, str(payload.get("csrf_token", "")))
+    idempotency_key = str(payload.get("idempotency_key") or "").strip()[:100]
+    if idempotency_key:
+        existing_kot = db.scalar(select(Kot).where(Kot.idempotency_key == idempotency_key))
+        if existing_kot is not None:
+            return JSONResponse({"ok": True, "kot": _kot_dict(existing_kot), "duplicate": True})
     items = _clean_kot_items(payload.get("items"))
     total = sum((Decimal(str(row["amount"])) for row in items), Decimal("0.00"))
 
@@ -4071,6 +4222,7 @@ async def kots_api_save(request: Request, db: Session = Depends(get_db)):
     guest_name = (guest.full_name or guest.name) if guest else str(payload.get("guest_name") or "").strip()[:160]
     if kot is None:
         kot = Kot(
+            idempotency_key=idempotency_key or None,
             kot_number=_next_kot_number(db),
             issued_by_name=_staff_name(user),
             created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
@@ -4352,8 +4504,10 @@ async def api_kot_cut(
         f"Ready by {_staff_name(user)} · room {kot.room_number or kot.table_number or 'walk-in'}",
     )
     db.commit()
-    db.refresh(kot)
-    return JSONResponse({"ok": True, "kot": _kot_dict(kot)})
+    saved_kot = db.get(Kot, kot.id)
+    if saved_kot is None:
+        raise HTTPException(409, "This KOT was removed by another device.")
+    return JSONResponse({"ok": True, "kot": _kot_dict(saved_kot)})
 
 
 @app.post("/api/kots/{kot_id}/status")
@@ -4407,8 +4561,10 @@ async def api_kot_status(
         raise HTTPException(409, "This KOT changed on another device. Refresh and retry.")
     _audit(db, user, "kot.status", "kot", kot.kot_number, f"{current} → {target}")
     db.commit()
-    db.refresh(kot)
-    return JSONResponse({"ok": True, "kot": _kot_dict(kot)})
+    saved_kot = db.get(Kot, kot.id)
+    if saved_kot is None:
+        raise HTTPException(409, "This KOT was removed by another device.")
+    return JSONResponse({"ok": True, "kot": _kot_dict(saved_kot)})
 
 
 @app.post("/api/kots/{kot_id}/delete")
@@ -4576,6 +4732,11 @@ async def mobile_kot_save(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(422, str(exc)) from exc
 
     raw_room_id = str(payload.get("room_id") or "").strip()
+    idempotency_key = str(payload.get("idempotency_key") or "").strip()[:100]
+    if idempotency_key:
+        existing_kot = db.scalar(select(Kot).where(Kot.idempotency_key == idempotency_key))
+        if existing_kot is not None:
+            return JSONResponse({"ok": True, "kot": _kot_dict(existing_kot), "duplicate": True})
     mode = str(payload.get("mode") or "").strip().lower()
     walk_in = mode == "walkin" or (
         not mode and not raw_room_id.isdigit() and bool(
@@ -4635,6 +4796,7 @@ async def mobile_kot_save(request: Request, db: Session = Depends(get_db)):
         guest_name = stay.guest_name or (guest.full_name or guest.name if guest else "") or "Guest"
     now_utc = local_now().astimezone(timezone.utc).replace(tzinfo=None)
     kot = Kot(
+        idempotency_key=idempotency_key or None,
         kot_number=_next_kot_number(db),
         room_id=room.id if room else None,
         room_number=room.number if room else "",
@@ -5136,13 +5298,15 @@ def collect_modal(request: Request, invoice_id: int, db: Session = Depends(get_d
 @app.post("/invoices/{invoice_id}/collect")
 def collect_invoice(
     request: Request, invoice_id: int, amount: str = Form("0"), method: str = Form("Cash"),
-    csrf_token: str = Form(""), db: Session = Depends(get_db),
+    idempotency_key: str = Form(""), csrf_token: str = Form(""), db: Session = Depends(get_db),
 ):
     user = user_or_redirect(request, db)
     check_csrf(request, csrf_token)
     invoice = db.scalar(select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room)).where(Invoice.id == invoice_id))
     if not invoice:
         raise HTTPException(404, "Receipt not found.")
+    if idempotency_key and db.scalar(select(Payment).where(Payment.idempotency_key == idempotency_key)):
+        return RedirectResponse(toast_url("/payments", "Payment was already recorded.", "info"), status_code=303)
     if invoice.status not in {"issued", "paid"}:
         raise HTTPException(409, "Only issued receipts can receive payments.")
     if invoice.balance <= 0:
@@ -5151,7 +5315,8 @@ def collect_invoice(
         raise HTTPException(422, "Choose a valid payment method.")
     try:
         value = Decimal(amount)
-        collect_payment(db, invoice, value, method, user.username, user.id)
+        key = (idempotency_key or f"payment:invoice:{invoice.id}:{amount}:{method}").strip()[:100]
+        collect_payment(db, invoice, value, method, user.username, user.id, key)
         _audit(db, user, "payment.receive", "invoice", invoice.invoice_number,
                f"{value:.2f} received by {method}")
         db.commit()
@@ -5243,13 +5408,6 @@ def payments_page(
         ).all()
         if not _is_demo_invoice(row[1])
     ][:300]
-    outstanding = [
-        invoice for invoice in db.scalars(select(Invoice).options(
-            selectinload(Invoice.guest), selectinload(Invoice.room)
-        ).where(Invoice.balance > 0, Invoice.status == "issued")
-            .order_by(Invoice.balance.desc()).limit(200)).all()
-        if not _is_demo_invoice(invoice)
-    ][:50]
     today = local_now().date().isoformat()
     month_start = (local_now().date() - timedelta(days=29)).isoformat()
     collected_today = sum(
@@ -5264,7 +5422,6 @@ def payments_page(
         if getattr(row["refund"], "business_date", None) == today
         and row["refund"].kind == "refund"
     )
-    outstanding_total = sum(float(invoice.balance) for invoice in outstanding)
     entries_today = sum(1 for payment in payments if payment.business_date == today)
     method_rows: dict[str, list[float]] = {}
     for payment in payments:
@@ -5278,11 +5435,11 @@ def payments_page(
     ]
     return render(request, "payments.html", db,
                   {
-                      "payments": payments, "refunds": refunds, "outstanding": outstanding,
+                      "payments": payments, "refunds": refunds,
                       "start": start, "end": end, "method": method, "invoice_filter": invoice,
                       "payment_methods": payment_methods,
                       "collected_today": collected_today, "cash_today": cash_today,
-                      "refunds_today": refunds_today, "outstanding_total": outstanding_total,
+                      "refunds_today": refunds_today,
                       "entries_today": entries_today,
                       "method_totals": method_totals,
                   })
@@ -7591,44 +7748,722 @@ async def website_admin_proxy(request: Request, path: str = "", db: Session = De
 
 
 @app.get("/healthz")
-def healthz():
-    return {"status": "ok"}
+@app.get("/health", include_in_schema=False)
+@app.get("/api/health", include_in_schema=False)
+def healthz(db: Session = Depends(get_db)):
+    """Report application and database readiness, not just process liveness."""
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        _log.exception("Database health check failed")
+        raise HTTPException(503, "Database is unavailable.") from exc
+    return {"status": "ok", "database": "ok"}
 
 
-# --------------------------------------------------------------------------
-# Cloud KOT integration dashboard. Additive: the route only reads the mirror
-# tables plus the poller's in-memory status, and the manual action merely wakes
-# the existing poller — no local billing data is rewritten here.
-# --------------------------------------------------------------------------
-@app.get("/kot-integration")
-def kot_integration_page(request: Request, db: Session = Depends(get_db)):
+# ---------------------------------------------------------------------------
+# Income & Expenses — additive Finance module. Revenue is derived only from
+# issued invoice lines; collections, refunds and expenses stay separate.
+# ---------------------------------------------------------------------------
+def _xpense_can_write(db: Session, user: User) -> bool:
+    if user.role == "admin":
+        return True
+    row = db.get(HotelSetting, "expenses_staff_write")
+    return bool(row and row.value == "1")
+
+
+def _xpense_download(content: bytes, filename: str, media_type: str) -> Response:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", filename).strip("-.")
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{safe}"'},
+    )
+
+
+def _income_expenses_redirect(business_date: str, message: str, kind: str = "success") -> RedirectResponse:
+    return RedirectResponse(
+        toast_url(f"/income-expenses?date={business_date}", message, kind), status_code=303
+    )
+
+
+@app.get("/income-expenses")
+def income_expenses_page(request: Request, db: Session = Depends(get_db)):
     user = user_or_redirect(request, db)
-    if user.role != "admin":
-        raise HTTPException(403, "Only administrators can view the cloud KOT sync.")
-    config = kot_sync.KotSyncSettings.from_env()
-    poller = kot_sync.get_poller()
-    return render(request, "kot_integration.html", db, {
-        "active_page": "kot-integration",
-        "sync": kot_sync.snapshot(db),
-        "config": config.public_summary(),
-        "poller": poller.status() if poller is not None else None,
-        "sync_requested": request.query_params.get("sync") == "1",
+    fallback = local_now().date().isoformat()
+    try:
+        business_date = income_service.parse_day(request.query_params.get("date"), fallback)
+    except ValueError:
+        business_date = fallback
+    selected_date = date.fromisoformat(business_date)
+    previous_day = (selected_date - timedelta(days=1)).isoformat()
+    next_day = (selected_date + timedelta(days=1)).isoformat()
+    try:
+        month = income_service.parse_month(
+            request.query_params.get("month"), business_date[:7]
+        )
+    except ValueError:
+        month = business_date[:7]
+    view = (request.query_params.get("view") or "daily").strip().lower()
+    if view not in {"daily", "monthly", "yearly", "compare"}:
+        view = "daily"
+
+    accounting_service.ensure_day(db, business_date)
+    db.commit()
+    report = accounting_service.build_daily_report(db, business_date)
+    monthly = accounting_service.monthly_summary(db, month)
+
+    compare_date = ""
+    compare_report = None
+    if view == "compare":
+        try:
+            compare_date = income_service.parse_day(request.query_params.get("compare"))
+            compare_report = accounting_service.build_daily_report(db, compare_date)
+        except ValueError:
+            compare_date = ""
+            view = "daily"
+
+    year = business_date[:4]
+    year_income = income_service.build_income(db, f"{year}-01-01", f"{year}-12-31")
+    year_expenses, _ = accounting_service.expense_rows(db, f"{year}-01-01", f"{year}-12-31")
+    year_manual_income, _ = accounting_service.manual_income_rows(db, f"{year}-01-01", f"{year}-12-31")
+    year_sheet = accounting_service.grocery_sheet_totals_by_date(db, f"{year}-01-01", f"{year}-12-31")
+    year_by_month: dict[str, dict] = {}
+    for key, values in year_income["by_date"].items():
+        bucket = year_by_month.setdefault(key[:7], {
+            "gross_income": 0.0, "discounts": 0.0, "refunds": 0.0,
+            "net_income": 0.0, "collected": 0.0, "expenses": 0.0,
+            "profit_loss": 0.0,
+        })
+        for field in ("gross_income", "discounts", "refunds", "net_income", "collected"):
+            bucket[field] = round(bucket[field] + values.get(field, 0.0), 2)
+        bucket["profit_loss"] = round(bucket["profit_loss"] + values.get("net_income", 0.0), 2)
+    for row in year_manual_income:
+        bucket = year_by_month.setdefault(row["business_date"][:7], {
+            "gross_income": 0.0, "discounts": 0.0, "refunds": 0.0,
+            "net_income": 0.0, "collected": 0.0, "expenses": 0.0,
+            "profit_loss": 0.0,
+        })
+        bucket["gross_income"] = round(bucket["gross_income"] + row["amount"], 2)
+        bucket["net_income"] = round(bucket["net_income"] + row["amount"], 2)
+        bucket["profit_loss"] = round(bucket["profit_loss"] + row["amount"], 2)
+    for row in year_expenses:
+        bucket = year_by_month.setdefault(row["business_date"][:7], {
+            "gross_income": 0.0, "discounts": 0.0, "refunds": 0.0,
+            "net_income": 0.0, "collected": 0.0, "expenses": 0.0,
+            "profit_loss": 0.0,
+        })
+        bucket["expenses"] = round(bucket["expenses"] + row["amount"], 2)
+        bucket["profit_loss"] = round(bucket["profit_loss"] - row["amount"], 2)
+    for key, values in year_sheet.items():
+        bucket = year_by_month.setdefault(key[:7], {
+            "gross_income": 0.0, "discounts": 0.0, "refunds": 0.0,
+            "net_income": 0.0, "collected": 0.0, "expenses": 0.0,
+            "profit_loss": 0.0,
+        })
+        sheet_total = round(values["grocery"] + values["salary"], 2)
+        bucket["expenses"] = round(bucket["expenses"] + sheet_total, 2)
+        bucket["profit_loss"] = round(bucket["profit_loss"] - sheet_total, 2)
+
+    income_labels = {
+        "Room Revenue": "Room Revenue",
+        "Fooding": "Food Revenue",
+        "Drinks": "Drinks Revenue",
+    }
+    income_table_rows = [
+        {
+            "description": income_labels.get(name, name),
+            "amount": income_service.num(report["income"]["by_category"].get(name, 0.0)),
+            "remarks": "Issued invoice lines",
+        }
+        for name in income_service.INCOME_CATEGORIES
+        if name != "Final / Grand Total"
+    ]
+    income_table_rows.extend(
+        {
+            "id": row["id"],
+            "description": row["description"],
+            "amount": row["amount"],
+            "remarks": row["remarks"],
+            "manual": True,
+        }
+        for row in report.get("manual_income", [])
+    )
+
+    snapshot_rows = []
+    for snapshot in db.scalars(
+        select(models.AccountingSnapshot)
+        .where(models.AccountingSnapshot.business_date == business_date)
+        .order_by(models.AccountingSnapshot.created_at.desc())
+        .limit(10)
+    ):
+        try:
+            totals = json.loads(snapshot.totals_json or "{}")
+        except (TypeError, ValueError):
+            totals = {}
+        snapshot_rows.append({
+            "version": snapshot.version,
+            "kind": snapshot.kind,
+            "created_by": snapshot.created_by,
+            "created_at": snapshot.created_at,
+            "net_income": float(totals.get("net_income") or 0),
+            "expenses": float(totals.get("expenses") or 0),
+            "profit_loss": float(totals.get("profit_loss") or 0),
+        })
+
+    return render(request, "income_expenses.html", db, {
+        "active_page": "income-expenses",
+        "header_title": "Income & Expenses",
+        "business_date": business_date,
+        "previous_day": previous_day,
+        "next_day": next_day,
+        "report": report,
+        "month": month,
+        "monthly": monthly,
+        "view": view,
+        "compare_date": compare_date,
+        "compare_report": compare_report,
+        "year": year,
+        "year_by_month": dict(sorted(year_by_month.items())),
+        "categories": accounting_service.category_map(db),
+        "snapshots": snapshot_rows,
+        "can_write": _xpense_can_write(db, user),
+        "is_admin": user.role == "admin",
+        "income_categories": income_service.INCOME_CATEGORIES,
+        "income_table_rows": income_table_rows,
+        "payment_methods": tuple(
+            part.strip() for part in (
+                db.get(HotelSetting, "payment_methods").value
+                if db.get(HotelSetting, "payment_methods") else ""
+            ).split(",") if part.strip()
+        ) or income_service.PAYMENT_METHODS,
     })
 
 
-@app.post("/kot-integration/sync")
-async def kot_integration_sync(request: Request, db: Session = Depends(get_db)):
+@app.post("/income-expenses/expenses/save")
+async def income_expenses_save(request: Request, db: Session = Depends(get_db)):
     user = user_or_redirect(request, db)
-    if user.role != "admin":
-        raise HTTPException(403, "Only administrators can run the cloud KOT sync.")
+    if not _xpense_can_write(db, user):
+        raise HTTPException(403, "Your role cannot edit expenses.")
     form = await request.form()
     check_csrf(request, str(form.get("csrf_token", "")))
-    poller = kot_sync.get_poller()
-    if poller is None:
-        raise HTTPException(
-            409,
-            "Cloud KOT sync is not configured. Set KOT_CLOUD_URL, KOT_CLOUD_USERNAME "
-            "and KOT_CLOUD_PASSWORD, then restart the webapp.",
+    fallback_date = income_service.parse_day(
+        str(form.get("business_date") or ""), local_now().date().isoformat()
+    )
+    try:
+        expense_payload = json.loads(
+            str(form.get("expense_rows_json") or form.get("rows_json") or "[]")
         )
-    poller.request_sync()
-    return RedirectResponse("/kot-integration?sync=1", status_code=303)
+        income_payload = json.loads(str(form.get("income_rows_json") or "[]"))
+        if not isinstance(expense_payload, list) or not isinstance(income_payload, list):
+            raise ValueError("Invalid ledger rows.")
+        expense_changes = accounting_service.save_expense_rows(
+            db, expense_payload, user, allow_closed=False
+        )
+        income_changes = accounting_service.save_manual_income_rows(
+            db, income_payload, user, allow_closed=False
+        )
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return _income_expenses_redirect(fallback_date, str(exc), "error")
+    for change in expense_changes:
+        accounting_service.audit(
+            db, user, f"expense_{change['action']}", "expense",
+            change["id"], json.dumps(change, sort_keys=True, default=str),
+        )
+    for change in income_changes:
+        accounting_service.audit(
+            db, user, f"manual_income_{change['action']}", "manual_income",
+            change["id"], json.dumps(change, sort_keys=True, default=str),
+        )
+    db.commit()
+    touched_days: set[str] = set()
+    for change in [*expense_changes, *income_changes]:
+        before_date = str(change.get("before", {}).get("business_date") or "")
+        if before_date:
+            touched_days.add(before_date)
+    for item in [*expense_payload, *income_payload]:
+        try:
+            touched_days.add(income_service.parse_day(str(item.get("business_date") or "")))
+        except ValueError:
+            continue
+    for business_date in touched_days:
+        day = db.get(models.AccountingDay, business_date)
+        if day and day.status == "closed":
+            accounting_service.snapshot_correction(db, business_date, user.username)
+    saved = len(expense_changes) + len(income_changes)
+    target_date = sorted(touched_days)[-1] if touched_days else fallback_date
+    return _income_expenses_redirect(target_date, f"Saved {saved} row(s).")
+
+
+@app.post("/income-expenses/expenses/delete")
+async def income_expenses_delete(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if not _xpense_can_write(db, user):
+        raise HTTPException(403, "Your role cannot delete expenses.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    fallback_date = income_service.parse_day(
+        str(form.get("business_date") or ""), local_now().date().isoformat()
+    )
+    try:
+        expense_id = int(str(form.get("expense_id", "")))
+        expense = db.get(models.Expense, expense_id)
+        business_date = expense.business_date if expense else fallback_date
+        change = accounting_service.delete_expense(
+            db, expense_id, user, allow_closed=False
+        )
+    except (ValueError, TypeError) as exc:
+        return _income_expenses_redirect(fallback_date, str(exc), "error")
+    accounting_service.audit(
+        db, user, "expense_delete", "expense", expense_id,
+        json.dumps(change, sort_keys=True),
+    )
+    db.commit()
+    day = db.get(models.AccountingDay, business_date)
+    if day and day.status == "closed":
+        accounting_service.snapshot_correction(db, business_date, user.username)
+    return _income_expenses_redirect(business_date, "Expense deleted.", "warning")
+
+
+@app.post("/income-expenses/income/delete")
+async def income_expenses_income_delete(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if not _xpense_can_write(db, user):
+        raise HTTPException(403, "Your role cannot delete income rows.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    fallback_date = income_service.parse_day(
+        str(form.get("business_date") or ""), local_now().date().isoformat()
+    )
+    try:
+        income_id = int(str(form.get("income_id", "")))
+        income = db.get(models.ManualIncome, income_id)
+        business_date = income.business_date if income else fallback_date
+        change = accounting_service.delete_manual_income(
+            db, income_id, user, allow_closed=False
+        )
+    except (ValueError, TypeError) as exc:
+        return _income_expenses_redirect(fallback_date, str(exc), "error")
+    accounting_service.audit(
+        db, user, "manual_income_delete", "manual_income", income_id,
+        json.dumps(change, sort_keys=True, default=str),
+    )
+    db.commit()
+    day = db.get(models.AccountingDay, business_date)
+    if day and day.status == "closed":
+        accounting_service.snapshot_correction(db, business_date, user.username)
+    return _income_expenses_redirect(business_date, "Income row deleted.", "warning")
+
+
+@app.post("/income-expenses/categories")
+async def income_expenses_categories(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can manage expense categories.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    action = (form.get("action") or "add").strip()
+    business_date = income_service.parse_day(
+        str(form.get("business_date") or ""), local_now().date().isoformat()
+    )
+    target = f"/income-expenses?date={business_date}"
+    try:
+        if action == "add":
+            name = str(form.get("name") or "").strip()
+            if not name:
+                raise ValueError("Category name is required.")
+            existing = db.scalar(select(models.ExpenseCategory).where(
+                func.lower(models.ExpenseCategory.name) == name.lower()
+            ))
+            if existing:
+                return RedirectResponse(
+                    toast_url(target, "That category already exists.", "warning"), status_code=303
+                )
+            category = accounting_service.get_or_create_category(db, name, user.username)
+        else:
+            category = db.get(models.ExpenseCategory, int(str(form.get("category_id", ""))))
+            if category is None:
+                raise ValueError("Category not found.")
+            if action == "rename":
+                new_name = str(form.get("name") or "").strip()
+                if not new_name:
+                    raise ValueError("New category name is required.")
+                category.name = new_name[:100]
+            elif action == "toggle":
+                category.active = not category.active
+            else:
+                raise ValueError("Unknown category action.")
+        accounting_service.audit(
+            db, user, f"expense_category_{action}", "expense_category",
+            category.id, json.dumps({"name": category.name, "active": category.active}),
+        )
+        db.commit()
+        return RedirectResponse(
+            toast_url(target, "Expense category saved.", "success"), status_code=303
+        )
+    except (ValueError, TypeError) as exc:
+        return RedirectResponse(toast_url(target, str(exc), "error"), status_code=303)
+
+
+@app.post("/income-expenses/close")
+async def income_expenses_close(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can close an accounting day.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    business_date = income_service.parse_day(str(form.get("business_date") or ""))
+    return_to = str(form.get("return_to") or "")
+    if not return_to.startswith("/") or return_to.startswith("//"):
+        return_to = ""
+    created = accounting_service.close_day(db, business_date, user.username)
+    accounting_service.audit(
+        db, user, "accounting_day_close", "accounting_day", business_date,
+        f"Snapshot created: {created}",
+    )
+    db.commit()
+    return RedirectResponse(
+        toast_url(
+            return_to or f"/income-expenses?date={business_date}",
+            f"{business_date} closed and snapshotted." if created else f"{business_date} was already closed.",
+            "success" if created else "info",
+        ),
+        status_code=303,
+    )
+
+
+@app.post("/income-expenses/reopen")
+async def income_expenses_reopen(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can reopen an accounting day.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    business_date = income_service.parse_day(str(form.get("business_date") or ""))
+    reason = str(form.get("reason") or "")
+    return_to = str(form.get("return_to") or "")
+    if not return_to.startswith("/") or return_to.startswith("//"):
+        return_to = ""
+    try:
+        accounting_service.reopen_day(db, business_date, user.username, reason)
+    except ValueError as exc:
+        return RedirectResponse(
+            toast_url(return_to or "/income-expenses", str(exc), "error"), status_code=303
+        )
+    accounting_service.audit(
+        db, user, "accounting_day_reopen", "accounting_day", business_date, reason
+    )
+    db.commit()
+    return RedirectResponse(
+        toast_url(
+            return_to or f"/income-expenses?date={business_date}",
+            f"{business_date} reopened for corrections.",
+            "warning",
+        ),
+        status_code=303,
+    )
+
+
+def _groceries_redirect(business_date: str, message: str, kind: str = "success") -> RedirectResponse:
+    return RedirectResponse(
+        toast_url(f"/groceries?date={business_date}", message, kind), status_code=303
+    )
+
+
+@app.get("/groceries")
+def groceries_page(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    fallback = local_now().date().isoformat()
+    try:
+        business_date = income_service.parse_day(request.query_params.get("date"), fallback)
+    except ValueError:
+        business_date = fallback
+    selected_date = date.fromisoformat(business_date)
+    previous_day = (selected_date - timedelta(days=1)).isoformat()
+    next_day = (selected_date + timedelta(days=1)).isoformat()
+    try:
+        month = income_service.parse_month(request.query_params.get("month"), business_date[:7])
+    except ValueError:
+        month = business_date[:7]
+    view = (request.query_params.get("view") or "daily").strip().lower()
+    if view not in {"daily", "monthly", "yearly", "compare"}:
+        view = "daily"
+
+    accounting_service.ensure_day(db, business_date)
+    db.commit()
+    report = accounting_service.build_daily_report(db, business_date)
+    grocery_rows, grocery_total = groceries_service.list_groceries(db, business_date)
+    salary_rows, salary_total = groceries_service.list_salaries(db, business_date)
+    bank_rows, bank_opening, bank_closing = groceries_service.list_bank(db, business_date)
+    settings = _billing_settings(db)
+
+    return render(request, "groceries.html", db, {
+        "active_page": "groceries",
+        "header_title": "Groceries",
+        "business_date": business_date,
+        "previous_day": previous_day,
+        "next_day": next_day,
+        "report": report,
+        "month": month,
+        "view": view,
+        "grocery_rows": grocery_rows,
+        "grocery_total": grocery_total,
+        "salary_rows": salary_rows,
+        "salary_total": salary_total,
+        "bank_rows": bank_rows,
+        "bank_opening": bank_opening,
+        "bank_closing": bank_closing,
+        "bank_opening_setting": income_service.num(
+            float(settings.get("bank_opening_balance") or 0)
+        ),
+        "can_write": _xpense_can_write(db, user),
+        "is_admin": user.role == "admin",
+    })
+
+
+@app.post("/groceries/save")
+async def groceries_save(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if not _xpense_can_write(db, user):
+        raise HTTPException(403, "Your role cannot edit this sheet.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    fallback_date = income_service.parse_day(
+        str(form.get("business_date") or ""), local_now().date().isoformat()
+    )
+    try:
+        payloads = {
+            "grocery": json.loads(str(form.get("grocery_rows_json") or "[]")),
+            "salary": json.loads(str(form.get("salary_rows_json") or "[]")),
+            "bank": json.loads(str(form.get("bank_rows_json") or "[]")),
+        }
+        if any(not isinstance(rows, list) for rows in payloads.values()):
+            raise ValueError("Invalid sheet rows.")
+        allow_closed = False
+        changes = {
+            "grocery": groceries_service.save_simple_rows(
+                db, models.GroceryEntry, payloads["grocery"], user,
+                allow_closed=allow_closed, fallback_description="Grocery purchase",
+            ),
+            "salary": groceries_service.save_simple_rows(
+                db, models.SalaryEntry, payloads["salary"], user,
+                allow_closed=allow_closed, fallback_description="Salary payment",
+            ),
+            "bank": groceries_service.save_bank_rows(
+                db, payloads["bank"], user, allow_closed=allow_closed,
+            ),
+        }
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return _groceries_redirect(fallback_date, str(exc), "error")
+
+    touched_days: set[str] = set()
+    for kind, rows in payloads.items():
+        for change in changes[kind]:
+            accounting_service.audit(
+                db, user, f"{kind}_{change['action']}", kind,
+                change["id"], json.dumps(change, sort_keys=True, default=str),
+            )
+            before_date = str(change.get("before", {}).get("business_date") or "")
+            if before_date:
+                touched_days.add(before_date)
+        for item in rows:
+            try:
+                touched_days.add(income_service.parse_day(str(item.get("business_date") or "")))
+            except ValueError:
+                continue
+    db.commit()
+    for business_date in touched_days:
+        day = db.get(models.AccountingDay, business_date)
+        if day and day.status == "closed":
+            accounting_service.snapshot_correction(db, business_date, user.username)
+    saved = sum(len(rows) for rows in changes.values())
+    return _groceries_redirect(fallback_date, f"Saved {saved} row(s).")
+
+
+@app.post("/groceries/delete")
+async def groceries_delete(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if not _xpense_can_write(db, user):
+        raise HTTPException(403, "Your role cannot delete this sheet's rows.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    fallback_date = income_service.parse_day(
+        str(form.get("business_date") or ""), local_now().date().isoformat()
+    )
+    kind = str(form.get("kind") or "").strip().lower()
+    targets = {
+        "grocery": (models.GroceryEntry, groceries_service.delete_simple_row),
+        "salary": (models.SalaryEntry, groceries_service.delete_simple_row),
+        "bank": (models.BankActivity, groceries_service.delete_bank_row),
+    }
+    if kind not in targets:
+        return _groceries_redirect(fallback_date, "Unknown row type.", "error")
+    try:
+        row_id = int(str(form.get("row_id", "")))
+        row = db.get(targets[kind][0], row_id)
+        business_date = row.business_date if row else fallback_date
+        allow_closed = False
+        if kind == "bank":
+            change = groceries_service.delete_bank_row(
+                db, row_id, user, allow_closed=allow_closed
+            )
+        else:
+            change = groceries_service.delete_simple_row(
+                db, targets[kind][0], row_id, user, allow_closed=allow_closed
+            )
+    except (ValueError, TypeError) as exc:
+        return _groceries_redirect(fallback_date, str(exc), "error")
+    accounting_service.audit(
+        db, user, f"{kind}_delete", kind, row_id,
+        json.dumps(change, sort_keys=True, default=str),
+    )
+    db.commit()
+    day = db.get(models.AccountingDay, business_date)
+    if day and day.status == "closed":
+        accounting_service.snapshot_correction(db, business_date, user.username)
+    return _groceries_redirect(business_date, f"{kind.title()} row deleted.", "warning")
+
+
+@app.get("/income-expenses/export.xlsx")
+def income_expenses_export_xlsx(request: Request, db: Session = Depends(get_db)):
+    user_or_redirect(request, db)
+    fallback = local_now().date().isoformat()
+    business_date = income_service.parse_day(request.query_params.get("date"), fallback)
+    month = income_service.parse_month(request.query_params.get("month"), business_date[:7])
+    report = accounting_service.build_daily_report(db, business_date)
+    workbook = accounting_export.build_workbook(
+        report, monthly=accounting_service.monthly_summary(db, month)
+    )
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return _xpense_download(
+        buffer.getvalue(), f"income-expenses-{business_date}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.get("/income-expenses/export.csv")
+def income_expenses_export_csv(request: Request, db: Session = Depends(get_db)):
+    user_or_redirect(request, db)
+    business_date = income_service.parse_day(
+        request.query_params.get("date"), local_now().date().isoformat()
+    )
+    report = accounting_service.build_daily_report(db, business_date)
+    return _xpense_download(
+        accounting_export.expenses_csv(report["expenses"]),
+        f"expenses-{business_date}.csv", "text/csv; charset=utf-8",
+    )
+
+
+@app.get("/income-expenses/import-template.xlsx")
+def income_expenses_import_template(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can import expenses.")
+    buffer = io.BytesIO()
+    accounting_export.template_workbook().save(buffer)
+    return _xpense_download(
+        buffer.getvalue(), "expense-import-template.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.get("/income-expenses/import")
+def income_expenses_import_form(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can import expenses.")
+    return render(request, "income_expenses_import.html", db, {
+        "active_page": "income-expenses",
+        "header_title": "Import Expenses",
+        "business_date": local_now().date().isoformat(),
+        "errors": [],
+        "rows": [],
+        "summary": None,
+        "token": "",
+        "is_admin": True,
+    })
+
+
+@app.post("/income-expenses/import/preview")
+async def income_expenses_import_preview(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can import expenses.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    upload = form.get("file")
+    if not isinstance(upload, StarletteUploadFile):
+        return render(request, "income_expenses_import.html", db, {
+            "active_page": "income-expenses", "header_title": "Import Expenses",
+            "business_date": local_now().date().isoformat(),
+            "errors": ["Choose an .xlsx or .csv file."], "rows": [], "summary": None,
+            "token": "", "is_admin": True,
+        }, status_code=400)
+    content = await upload.read(2 * 1024 * 1024 + 1)
+    if len(content) > 2 * 1024 * 1024:
+        return render(request, "income_expenses_import.html", db, {
+            "active_page": "income-expenses", "header_title": "Import Expenses",
+            "business_date": local_now().date().isoformat(),
+            "errors": ["The import file may not exceed 2 MB."], "rows": [], "summary": None,
+            "token": "", "is_admin": True,
+        }, status_code=400)
+    rows, errors = accounting_service.parse_expense_upload(upload.filename or "", content)
+    if not errors:
+        errors = [] if rows else ["The file has no expense rows."]
+    summary = accounting_service.validate_import_rows(db, rows) if rows else None
+    token = ""
+    if rows:
+        token = secrets.token_urlsafe(24)
+        batch = models.ExpenseImportBatch(
+            token=token,
+            filename=(upload.filename or "expenses")[:240],
+            rows_json=json.dumps(rows, sort_keys=True, default=str),
+            summary_json=json.dumps(summary or {}, sort_keys=True),
+            status="preview",
+            created_by=user.id,
+            created_by_name=user.username,
+        )
+        db.add(batch)
+        db.commit()
+    return render(request, "income_expenses_import.html", db, {
+        "active_page": "income-expenses",
+        "header_title": "Import Expenses",
+        "business_date": local_now().date().isoformat(),
+        "errors": errors,
+        "rows": rows,
+        "summary": summary,
+        "token": token,
+        "is_admin": True,
+    })
+
+
+@app.post("/income-expenses/import/confirm")
+async def income_expenses_import_confirm(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    if user.role != "admin":
+        raise HTTPException(403, "Only administrators can import expenses.")
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    token = str(form.get("token") or "")
+    allow_duplicates = str(form.get("allow_duplicates") or "").lower() in {"1", "on", "true"}
+    try:
+        summary = accounting_service.confirm_import(
+            db, token, user, allow_duplicates=allow_duplicates
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            toast_url("/income-expenses/import", str(exc), "error"), status_code=303
+        )
+    accounting_service.audit(
+        db, user, "expense_import_confirm", "expense_import", token,
+        json.dumps(summary, sort_keys=True),
+    )
+    db.commit()
+    return RedirectResponse(
+        toast_url(
+            "/income-expenses",
+            f"Imported {summary.get('imported', 0)} expense(s); skipped {summary.get('skipped', 0)}.",
+            "success",
+        ),
+        status_code=303,
+    )

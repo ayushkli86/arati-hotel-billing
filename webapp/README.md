@@ -11,11 +11,13 @@ python -m venv .venv-web
 source .venv-web/bin/activate
 pip install -r webapp/requirements.txt
 python -m webapp.seed
-python -m webapp.seed_menu   # apply the latest full restaurant menu
+# `webapp.seed` also applies the full restaurant menu; this command is useful
+# when updating the menu on an existing installation.
+python -m webapp.seed_menu
 uvicorn webapp.main:app --reload
 ```
 
-Open <http://127.0.0.1:8000/billing/create> for Create Ireceipt (or <http://127.0.0.1:8000> for the dashboard). From the repository root, `./run_web.sh` performs the base setup/start (venv, deps, `webapp.seed`, Uvicorn); run `python -m webapp.seed_menu` afterward when you need the current full menu in the same database. Demo accounts (development):
+Open <http://127.0.0.1:8000/billing/create> for Create Ireceipt (or <http://127.0.0.1:8000> for the dashboard). From the repository root, `./run_web.sh` performs the complete setup/start (venv, deps, full seed, Uvicorn). Run `python -m webapp.seed_menu` afterward when updating the menu on an existing database. Demo accounts (development):
 
 - Admin: `admin` / `admin123`
 - Staff: `frontdesk` / `staff123`
@@ -24,7 +26,7 @@ Open <http://127.0.0.1:8000/billing/create> for Create Ireceipt (or <http://127.
 
 1. Install Python 3.11+ with **Add Python to PATH** enabled.
 2. Double-click `run_web.bat` from the repository root (first run requires internet to install dependencies).
-3. The script stores the virtual environment, database, and generated files under `%LOCALAPPDATA%\AratiHotel\WebBilling`, runs the base seed, and opens the app.
+3. The script stores the virtual environment, database, and generated files under `%LOCALAPPDATA%\AratiHotel\WebBilling`, runs the complete seed, and opens the app.
 
 To apply the latest restaurant menu seed against that environment/database, run from the repository root:
 

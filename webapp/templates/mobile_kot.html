@@ -17,7 +17,6 @@
       <div>
         <p class="eyebrow">Kitchen <span class="text-slate-500">/</span> Mobile KOT</p>
         <h1 class="page-title">Send a KOT</h1>
-        <p class="page-subtitle">Pick a room or an individual guest, tap the dishes, send it to the kitchen.</p>
       </div>
     </div>
     <div class="mt-4 flex flex-wrap gap-2">
@@ -299,12 +298,14 @@ function mobileKot(config) {
       if (!this.cart.length) { this.error = 'Add at least one menu item.'; return; }
       this.sending = true;
       try {
+        const requestKey = window.crypto && crypto.randomUUID ? crypto.randomUUID() : `kot-${Date.now()}-${Math.random()}`;
         const response = await fetch('/mobile/kot/save', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             csrf_token: this.csrf,
+            idempotency_key: requestKey,
             mode: this.mode,
             room_id: this.mode === 'room' && this.activeRoom ? this.activeRoom.id : null,
             guest_name: this.mode === 'walkin' ? this.guestName.trim() : '',

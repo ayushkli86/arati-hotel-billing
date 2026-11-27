@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import Room, Stay, utcnow
-from . import guest_service, invoice_service, room_service
+from . import guest_service, room_service
 
 
 def create_stay(
@@ -60,13 +60,6 @@ def create_stay(
     db.flush()
 
     room_service.mark_occupied(db, room.id)
-    invoice_service.get_or_create_draft_invoice(
-        db,
-        guest_id=guest.id,
-        stay_id=stay.id,
-        room_id=room.id,
-        user_id=user_id,
-    )
     return stay
 
 

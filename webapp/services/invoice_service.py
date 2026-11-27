@@ -79,7 +79,7 @@ def get_or_create_draft_invoice(
         stay_id=stay.id if stay else None,
         room_id=(room_obj.id if room_obj else (stay.room_id if stay else None)),
         is_draft=True,
-        status="issued",
+        status="draft",
         bill_type="tax",
         invoice_type="Tax Invoice",
         issue_date=local_now(),

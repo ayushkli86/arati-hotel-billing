@@ -32,12 +32,7 @@ _lock_handle = None
 
 
 def _load_env(path: Path) -> None:
-    """Load ``.env`` so the desktop app runs the same cloud KOT sync as the server.
-
-    Real environment variables always win (the launcher itself may be started
-    with ``KOT_*`` already exported). The file is intentionally read before the
-    webapp modules are imported, because they resolve settings at import time.
-    """
+    """Load local application settings from ``.env`` before startup."""
     if not path.exists():
         return
     try:

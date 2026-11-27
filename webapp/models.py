@@ -93,6 +93,10 @@ class Reservation(Base):
     source: Mapped[str] = mapped_column(String(80), default="front desk")
     notes: Mapped[str] = mapped_column(Text, default="")
     cancel_reason: Mapped[str] = mapped_column(Text, default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True, index=True)
+    deposit_status: Mapped[str] = mapped_column(String(30), default="unapplied")
+    pre_checkin_room_status: Mapped[str] = mapped_column(String(30), default="available")
+    pre_checkin_housekeeping_status: Mapped[str] = mapped_column(String(30), default="clean")
     # Local (Asia/Kathmandu) business day the booking was made, stored day-wise.
     business_date: Mapped[str] = mapped_column(String(20), default="", index=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -178,6 +182,7 @@ class Invoice(Base):
     is_draft: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     bill_type: Mapped[str] = mapped_column(String(30), default="tax")
     copy_label: Mapped[str] = mapped_column(String(80), default="")
+    checkout_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     guest: Mapped[Guest] = relationship(back_populates="invoices")
     stay: Mapped[Stay | None] = relationship(back_populates="invoices")
@@ -224,6 +229,7 @@ class Kot(Base):
 
     __tablename__ = "kots"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
     kot_number: Mapped[str] = mapped_column(String(40), unique=True, index=True, default="")
     invoice_id: Mapped[int | None] = mapped_column(
         ForeignKey("invoices.id", ondelete="CASCADE"), nullable=True, index=True,
@@ -316,6 +322,9 @@ class Payment(Base):
     business_date: Mapped[str] = mapped_column(String(20), default="")
     created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    entry_type: Mapped[str] = mapped_column(String(30), default="payment", index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
+    reversal_of_id: Mapped[int | None] = mapped_column(ForeignKey("payments.id"), nullable=True, index=True)
     invoice: Mapped[Invoice] = relationship(back_populates="payments")
 
 
@@ -515,3 +524,162 @@ User.attendance_records: Mapped[list["StaffAttendance"]] = relationship(
     "StaffAttendance", back_populates="user", cascade="all, delete-orphan",
     foreign_keys="StaffAttendance.user_id",
 )
+
+
+class ExpenseCategory(Base):
+    """Ledger category for manually recorded hotel expenses.
+
+    Seeded once with the hotel's standing categories (Grocery, Salary, ...).
+    Users may add more; no category is ever removed by the application.
+    """
+
+    __tablename__ = "expense_categories"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(80), default="system")
+
+
+class Expense(Base):
+    """One manually entered expense. Source rows are never overwritten."""
+
+    __tablename__ = "expenses"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    business_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("expense_categories.id"), index=True)
+    description: Mapped[str] = mapped_column(String(240), default="")
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    payment_method: Mapped[str] = mapped_column(String(40), default="Cash")
+    vendor: Mapped[str] = mapped_column(String(160), default="")
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    reference_no: Mapped[str] = mapped_column(String(80), default="", index=True)
+    source: Mapped[str] = mapped_column(String(20), default="manual")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by_name: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    category: Mapped[ExpenseCategory] = relationship(foreign_keys=[category_id])
+
+
+class ManualIncome(Base):
+    """One manually entered income row, separate from issued invoice lines."""
+
+    __tablename__ = "manual_incomes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    business_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    description: Mapped[str] = mapped_column(String(240), default="")
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(20), default="manual")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by_name: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GroceryEntry(Base):
+    """One grocery purchase entered on the daily operations sheet."""
+
+    __tablename__ = "grocery_entries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    business_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    description: Mapped[str] = mapped_column(String(240), default="")
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by_name: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class SalaryEntry(Base):
+    """One staff salary entry entered on the daily operations sheet."""
+
+    __tablename__ = "salary_entries"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    business_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    description: Mapped[str] = mapped_column(String(240), default="")
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by_name: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class BankActivity(Base):
+    """One bank debit/credit with a stored running balance."""
+
+    __tablename__ = "bank_activities"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    business_date: Mapped[str] = mapped_column(String(20), default="", index=True)
+    description: Mapped[str] = mapped_column(String(240), default="")
+    debit: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    credit: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=Decimal("0.00"))
+    balance: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=Decimal("0.00"))
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by_name: Mapped[str] = mapped_column(String(80), default="")
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AccountingDay(Base):
+    """One business day's accounting lifecycle (Nepali local calendar date)."""
+
+    __tablename__ = "accounting_days"
+    business_date: Mapped[str] = mapped_column(String(20), primary_key=True)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    closed_by: Mapped[str] = mapped_column(String(80), default="")
+    reopened_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reopened_by: Mapped[str] = mapped_column(String(80), default="")
+    reopen_reason: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AccountingSnapshot(Base):
+    """Immutable snapshot of the figures used for a daily close or correction."""
+
+    __tablename__ = "accounting_snapshots"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    business_date: Mapped[str] = mapped_column(String(20), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    kind: Mapped[str] = mapped_column(String(20), default="close")
+    totals_json: Mapped[str] = mapped_column(Text, default="{}")
+    details_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_by: Mapped[str] = mapped_column(String(80), default="scheduler")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    superseded_by: Mapped[int | None] = mapped_column(
+        ForeignKey("accounting_snapshots.id"), nullable=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint("business_date", "version", "kind", name="uq_accounting_snapshot_version"),
+    )
+
+
+class ExpenseImportBatch(Base):
+    """Preview/confirm staging for an uploaded expense workbook or CSV."""
+
+    __tablename__ = "expense_import_batches"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    filename: Mapped[str] = mapped_column(String(240), default="")
+    rows_json: Mapped[str] = mapped_column(Text, default="[]")
+    summary_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(20), default="preview", index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_by_name: Mapped[str] = mapped_column(String(80), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

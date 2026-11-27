@@ -63,12 +63,14 @@ def amount_in_words(value: float | Decimal | None) -> str:
 
 def collect_payment(
     db: Session, invoice: Invoice, amount: Decimal | float | str, method: str,
-    username: str, user_id: int | None = None,
+    username: str, user_id: int | None = None, idempotency_key: str | None = None,
 ) -> None:
     try:
         value = Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except InvalidOperation as exc:
         raise ValueError("Enter a valid payment amount.") from exc
+    if idempotency_key and db.query(Payment).filter(Payment.idempotency_key == idempotency_key).first():
+        return
     outstanding = Decimal(str(invoice.balance)).quantize(Decimal("0.01"))
     if not value.is_finite() or value <= 0 or value > outstanding:
         raise ValueError("Payment must be greater than zero and no more than the outstanding balance.")
@@ -83,6 +85,7 @@ def collect_payment(
         invoice_number=invoice.invoice_number,
         business_date=now.astimezone(BUSINESS_TZ).date().isoformat(),
         paid_at=now.replace(tzinfo=None), user_id=user_id,
+        entry_type="payment", idempotency_key=idempotency_key,
     ))
     # Completed checkout releases a room once its invoice has been settled.
     if invoice.balance == 0 and invoice.stay is not None and invoice.stay.status == "checked_out":

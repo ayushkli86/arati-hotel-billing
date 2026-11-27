@@ -19,4 +19,5 @@ fi
 
 echo "Initializing database..."
 "$VENV/bin/python" -m webapp.seed
+"$VENV/bin/python" -m webapp.seed_menu
 echo "Database initialized successfully!"

@@ -1,0 +1,1755 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Income &amp; Expenses · Aarati Hotel</title>
+
+  <!-- Inter is used for both data density and navigation clarity. -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+
+  <!-- SheetJS makes Excel import/export work with no build step. -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+
+  <style>
+    :root {
+      --dark-green: #0F4D2E;
+      --dark-green-deep: #0A3B23;
+      --light-green: #E3EEDD;
+      --cream: #F7F5EE;
+      --gold: #D4A93C;
+      --white: #FFFFFF;
+      --ink: #173128;
+      --muted: #6B7A72;
+      --line: #D8DED7;
+      --line-soft: #E8ECE6;
+      --focus: #2F6FED;
+      --positive: #0E7A43;
+      --negative: #C63C32;
+      --shadow: 0 10px 30px rgba(15, 77, 46, 0.08);
+      --sidebar-width: 215px;
+      --topbar-height: 74px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body { margin: 0; min-height: 100%; }
+
+    body {
+      font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: var(--ink);
+      background: var(--cream);
+      font-size: 14px;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input { font: inherit; }
+
+    button { cursor: pointer; }
+
+    [hidden] { display: none !important; }
+
+    /* ---------- Shell ---------- */
+
+    .sidebar {
+      position: fixed;
+      inset: 0 auto 0 0;
+      width: var(--sidebar-width);
+      background: var(--dark-green);
+      color: #E9F3EC;
+      display: flex;
+      flex-direction: column;
+      z-index: 40;
+      overflow-y: auto;
+    }
+
+    .brand {
+      height: var(--topbar-height);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 18px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      flex: 0 0 auto;
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: rgba(212, 169, 60, 0.16);
+      border: 1px solid rgba(212, 169, 60, 0.55);
+      color: var(--gold);
+      font-weight: 800;
+      letter-spacing: 0.02em;
+      flex: 0 0 auto;
+    }
+
+    .brand-text strong {
+      display: block;
+      color: var(--gold);
+      font-size: 15px;
+      line-height: 1.15;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-text span {
+      display: block;
+      margin-top: 3px;
+      color: rgba(212, 169, 60, 0.88);
+      font-size: 10.5px;
+      letter-spacing: 0.06em;
+    }
+
+    .nav {
+      padding: 16px 10px 10px;
+      flex: 1 1 auto;
+    }
+
+    .nav-section {
+      margin: 10px 10px 7px;
+      color: rgba(233, 243, 236, 0.48);
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+    }
+
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 38px;
+      padding: 0 11px;
+      border-radius: 7px;
+      color: rgba(233, 243, 236, 0.78);
+      text-decoration: none;
+      font-size: 12.5px;
+      font-weight: 500;
+      margin-bottom: 2px;
+      white-space: nowrap;
+    }
+
+    .nav-item:hover {
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--white);
+    }
+
+    .nav-item.active {
+      background: rgba(212, 169, 60, 0.19);
+      color: var(--white);
+      box-shadow: inset 3px 0 0 var(--gold);
+    }
+
+    .nav-icon {
+      width: 17px;
+      height: 17px;
+      display: grid;
+      place-items: center;
+      flex: 0 0 auto;
+      color: currentColor;
+    }
+
+    .nav-icon svg { width: 17px; height: 17px; }
+
+    .sidebar-bottom {
+      padding: 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      flex: 0 0 auto;
+    }
+
+    .user-card {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 8px 12px;
+    }
+
+    .avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--gold);
+      color: var(--dark-green-deep);
+      font-weight: 800;
+      flex: 0 0 auto;
+    }
+
+    .user-meta strong { display: block; font-size: 12px; line-height: 1.25; }
+    .user-meta span { display: block; margin-top: 2px; font-size: 10px; color: rgba(233, 243, 236, 0.6); }
+
+    .signout {
+      width: 100%;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: transparent;
+      color: #E9F3EC;
+      border-radius: 6px;
+      padding: 9px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .signout:hover { background: rgba(255, 255, 255, 0.08); }
+
+    .workspace {
+      margin-left: var(--sidebar-width);
+      min-height: 100vh;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      height: var(--topbar-height);
+      background: var(--dark-green);
+      color: var(--white);
+      display: grid;
+      grid-template-columns: minmax(240px, 1fr) auto minmax(160px, 1fr);
+      align-items: center;
+      gap: 16px;
+      padding: 0 24px;
+      box-shadow: 0 2px 12px rgba(10, 59, 35, 0.18);
+    }
+
+    .topbar-left { display: flex; align-items: center; gap: 11px; min-width: 0; }
+
+    .topbar-logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      border: 1px solid rgba(212, 169, 60, 0.7);
+      color: var(--gold);
+      background: rgba(212, 169, 60, 0.12);
+      font-size: 11px;
+      font-weight: 800;
+      flex: 0 0 auto;
+    }
+
+    .topbar-title strong {
+      display: block;
+      font-size: 12.5px;
+      letter-spacing: 0.11em;
+      white-space: nowrap;
+    }
+
+    .topbar-title span {
+      display: block;
+      color: rgba(233, 243, 236, 0.62);
+      font-size: 11px;
+      margin-top: 2px;
+    }
+
+    .topbar-center {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      justify-content: center;
+      white-space: nowrap;
+    }
+
+    .clock {
+      font-variant-numeric: tabular-nums;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--gold);
+    }
+
+    .date-stack {
+      display: grid;
+      gap: 2px;
+      border-left: 1px solid rgba(255, 255, 255, 0.16);
+      padding-left: 14px;
+    }
+
+    .date-stack strong { font-size: 12px; }
+    .date-stack span { font-size: 10.5px; color: rgba(233, 243, 236, 0.68); }
+
+    .topbar-right { justify-self: end; position: relative; }
+
+    .admin-button {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--white);
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .admin-menu {
+      position: absolute;
+      right: 0;
+      top: calc(100% + 8px);
+      width: 150px;
+      background: var(--white);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+      padding: 6px;
+    }
+
+    .admin-menu button {
+      width: 100%;
+      text-align: left;
+      border: 0;
+      background: transparent;
+      padding: 8px 9px;
+      border-radius: 5px;
+      font-size: 12px;
+    }
+
+    .admin-menu button:hover { background: var(--light-green); }
+
+    /* ---------- Main content ---------- */
+
+    .content {
+      padding: 24px 28px 44px;
+      max-width: 1180px;
+      margin: 0 auto;
+    }
+
+    .page-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 20px;
+      flex-wrap: wrap;
+    }
+
+    .title-wrap { display: flex; align-items: center; gap: 12px; }
+
+    .title-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      background: var(--dark-green);
+      color: var(--gold);
+    }
+
+    .title-icon svg { width: 21px; height: 21px; }
+
+    h1 {
+      margin: 0;
+      font-size: 24px;
+      letter-spacing: -0.025em;
+      color: var(--dark-green);
+      font-weight: 800;
+    }
+
+    .heading-subtitle {
+      margin: 3px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+
+    .date-picker {
+      border: 1px solid var(--line);
+      background: var(--white);
+      border-radius: 6px;
+      padding: 9px 10px;
+      color: var(--ink);
+      font-size: 12.5px;
+      min-width: 158px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 37px;
+      border-radius: 6px;
+      padding: 0 13px;
+      font-size: 12.5px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+    }
+
+    .btn:active { transform: translateY(1px); }
+
+    .btn svg { width: 15px; height: 15px; }
+
+    .btn-primary {
+      background: var(--dark-green);
+      color: var(--white);
+      border-color: var(--dark-green);
+    }
+
+    .btn-primary:hover { background: var(--dark-green-deep); }
+
+    .btn-green {
+      background: var(--dark-green);
+      color: var(--white);
+      border-color: var(--dark-green);
+    }
+
+    .btn-green:hover { background: var(--dark-green-deep); }
+
+    .btn-outline {
+      background: transparent;
+      color: var(--dark-green);
+      border-color: var(--dark-green);
+    }
+
+    .btn-outline:hover { background: var(--light-green); }
+
+    .btn-ghost {
+      background: var(--white);
+      color: var(--dark-green);
+      border-color: var(--line);
+    }
+
+    .btn-ghost:hover { border-color: var(--dark-green); }
+
+    .btn-danger-ghost {
+      background: var(--white);
+      color: var(--negative);
+      border-color: #E7C4C0;
+    }
+
+    .btn-danger-ghost:hover { background: #FFF4F2; }
+
+    .toast-region {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      display: grid;
+      gap: 8px;
+      z-index: 90;
+    }
+
+    .toast {
+      min-width: 230px;
+      max-width: 360px;
+      background: var(--dark-green);
+      color: var(--white);
+      padding: 11px 14px;
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+      font-size: 12.5px;
+      animation: toast-in 0.18s ease-out;
+    }
+
+    .toast.error { background: var(--negative); }
+    .toast.warn { background: #9A6A13; }
+
+    @keyframes toast-in {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* ---------- Ledger cards ---------- */
+
+    .ledger-card {
+      background: var(--white);
+      border: 1px solid var(--line-soft);
+      border-radius: 11px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      margin-bottom: 18px;
+    }
+
+    .card-header {
+      min-height: 54px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 18px;
+      background: var(--light-green);
+      border-bottom: 1px solid #D2E2CB;
+    }
+
+    .round-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--dark-green);
+      color: var(--white);
+      flex: 0 0 auto;
+    }
+
+    .round-icon svg { width: 14px; height: 14px; }
+
+    .card-header h2 {
+      margin: 0;
+      font-size: 15px;
+      color: var(--dark-green);
+      font-weight: 800;
+    }
+
+    .total-pill {
+      margin-left: auto;
+      background: var(--white);
+      border: 1px solid #C9DDC0;
+      color: var(--dark-green);
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .table-scroll { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 620px;
+    }
+
+    thead th {
+      height: 38px;
+      text-align: left;
+      padding: 0 14px;
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+      background: #FBFCFA;
+      border-bottom: 1px solid var(--line);
+    }
+
+    thead th.amount-column { text-align: right; }
+
+    tbody tr { height: 44px; border-bottom: 1px solid var(--line-soft); }
+
+    tbody tr:last-child { border-bottom: 0; }
+
+    tbody td {
+      padding: 5px 10px;
+      vertical-align: middle;
+    }
+
+    tbody td.index-cell {
+      width: 52px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    tbody td.description-cell { width: 38%; }
+    tbody td.amount-cell { width: 24%; }
+    tbody td.remarks-cell { width: auto; }
+    tbody td.action-cell { width: 44px; text-align: center; }
+
+    .cell-input {
+      width: 100%;
+      height: 32px;
+      border: 1px solid #CBD3CB;
+      border-radius: 4px;
+      background: var(--white);
+      color: var(--ink);
+      padding: 0 9px;
+      font-size: 12.5px;
+      outline: none;
+      transition: border-color 0.1s ease, box-shadow 0.1s ease;
+    }
+
+    .cell-input[readonly] {
+      background: #F5F7F3;
+      color: #3E5147;
+      font-weight: 600;
+    }
+
+    .cell-input.amount-input {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+
+    .cell-input:focus {
+      border-color: var(--focus);
+      box-shadow: 0 0 0 2px rgba(47, 111, 237, 0.18);
+      background: var(--white);
+    }
+
+    .delete-row {
+      width: 27px;
+      height: 27px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: #B45A52;
+      display: inline-grid;
+      place-items: center;
+    }
+
+    .delete-row:hover { background: #FFF1EF; color: var(--negative); }
+    .delete-row svg { width: 15px; height: 15px; }
+
+    .row-tools {
+      border-top: 1px solid var(--line-soft);
+      padding: 12px 14px 14px;
+      background: #FCFDFB;
+    }
+
+    .quick-add {
+      display: grid;
+      grid-template-columns: minmax(150px, 1.2fr) 140px minmax(150px, 1.5fr) auto;
+      gap: 8px;
+      margin-bottom: 9px;
+    }
+
+    .quick-add input {
+      height: 33px;
+      border: 1px solid #CBD3CB;
+      border-radius: 4px;
+      padding: 0 9px;
+      background: var(--white);
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    .quick-add input:focus {
+      border-color: var(--focus);
+      box-shadow: 0 0 0 2px rgba(47, 111, 237, 0.18);
+    }
+
+    .quick-add .qa-amount { text-align: right; font-variant-numeric: tabular-nums; }
+
+    .add-item {
+      border: 1px dashed var(--dark-green);
+      background: transparent;
+      color: var(--dark-green);
+      border-radius: 5px;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .add-item:hover { background: var(--light-green); }
+    .add-item svg { width: 13px; height: 13px; }
+
+    /* ---------- Net balance and actions ---------- */
+
+    .net-card {
+      background: var(--light-green);
+      border: 1px solid #CFE1C6;
+      border-radius: 11px;
+      box-shadow: var(--shadow);
+      min-height: 82px;
+      display: flex;
+      align-items: center;
+      padding: 0 20px;
+      margin: 8px 0 20px;
+    }
+
+    .net-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      background: var(--dark-green);
+      color: var(--gold);
+      display: grid;
+      place-items: center;
+      margin-right: 13px;
+    }
+
+    .net-icon svg { width: 20px; height: 20px; }
+
+    .net-label {
+      color: var(--dark-green);
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.01em;
+    }
+
+    .net-hint { color: var(--muted); font-size: 11px; margin-top: 3px; }
+
+    .net-value {
+      margin-left: auto;
+      font-size: 25px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: var(--dark-green);
+    }
+
+    .net-value.positive { color: var(--positive); }
+    .net-value.negative { color: var(--negative); }
+
+    .action-row {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .action-row .btn { min-width: 110px; min-height: 40px; }
+
+    /* ---------- Import preview modal ---------- */
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(7, 32, 20, 0.48);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      z-index: 100;
+    }
+
+    .modal {
+      width: min(760px, 100%);
+      max-height: min(80vh, 680px);
+      display: flex;
+      flex-direction: column;
+      background: var(--white);
+      border-radius: 12px;
+      box-shadow: 0 24px 60px rgba(7, 32, 20, 0.3);
+      overflow: hidden;
+    }
+
+    .modal-header {
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--line);
+      background: var(--light-green);
+    }
+
+    .modal-header h2 { margin: 0; color: var(--dark-green); font-size: 16px; }
+    .modal-header p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+
+    .modal-body { padding: 16px 18px; overflow: auto; }
+
+    .preview-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+
+    .preview-stat {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    .preview-stat span { display: block; color: var(--muted); font-size: 11px; }
+    .preview-stat strong { display: block; margin-top: 3px; font-size: 17px; color: var(--dark-green); }
+
+    .preview-table { min-width: 0; font-size: 12px; }
+    .preview-table thead th, .preview-table tbody td { padding: 0 8px; }
+    .preview-table tbody tr { height: 34px; }
+
+    .badge {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 2px 7px;
+      font-size: 10px;
+      font-weight: 700;
+      background: var(--light-green);
+      color: var(--dark-green);
+    }
+
+    .badge.custom { background: #FFF3D8; color: #8A6414; }
+
+    .modal-footer {
+      display: flex;
+      justify-content: flex-end;
+      gap: 9px;
+      padding: 13px 18px;
+      border-top: 1px solid var(--line);
+      background: #FCFDFB;
+    }
+
+    /* ---------- Responsive and print ---------- */
+
+    @media (max-width: 1100px) {
+      :root { --sidebar-width: 72px; }
+      .brand { padding: 0 17px; }
+      .brand-text, .nav-section, .nav-label, .user-meta { display: none; }
+      .nav { padding: 14px 9px; }
+      .nav-item { justify-content: center; padding: 0; }
+      .nav-item.active { box-shadow: inset 3px 0 0 var(--gold); }
+      .sidebar-bottom { padding: 10px; }
+      .user-card { justify-content: center; padding: 8px 0 10px; }
+      .signout { font-size: 0; }
+      .signout::after { content: "↪"; font-size: 17px; }
+      .topbar { grid-template-columns: 1fr auto 1fr; padding: 0 16px; }
+      .topbar-title span { display: none; }
+      .topbar-center { gap: 9px; }
+      .date-stack { padding-left: 9px; }
+      .content { padding: 20px 18px 40px; }
+    }
+
+    @media (max-width: 760px) {
+      :root { --topbar-height: 64px; }
+      .topbar { grid-template-columns: auto 1fr auto; }
+      .topbar-title { display: none; }
+      .topbar-center { justify-content: flex-start; flex-wrap: wrap; gap: 4px 10px; }
+      .clock { font-size: 17px; }
+      .date-stack { border-left: 0; padding-left: 0; }
+      .date-stack span { display: none; }
+      .page-heading { align-items: flex-start; }
+      .toolbar { width: 100%; }
+      .toolbar .btn { flex: 1 1 auto; }
+      .quick-add { grid-template-columns: 1fr 120px; }
+      .quick-add .qa-remarks { grid-column: 1 / -1; }
+      .preview-grid { grid-template-columns: 1fr; }
+      .action-row { justify-content: stretch; }
+      .action-row .btn { flex: 1; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    }
+
+    @media print {
+      :root { --sidebar-width: 0px; }
+      .sidebar, .topbar, .toolbar, .row-tools, .action-row, .toast-region, .modal-backdrop { display: none !important; }
+      .workspace { margin-left: 0; }
+      .content { padding: 0; max-width: none; }
+      .ledger-card, .net-card { box-shadow: none; break-inside: avoid; }
+      .table-scroll { overflow: visible; }
+      table { min-width: 0; }
+      .cell-input { border-color: transparent; background: transparent !important; }
+      .cell-input[readonly] { color: var(--ink); }
+    }
+  </style>
+</head>
+
+<body>
+  <!-- Fixed navigation rail. Income & Expenses is the active finance screen. -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">AH</div>
+      <div class="brand-text">
+        <strong>Aarati Hotel</strong>
+        <span>Stay · Dine · Relax</span>
+      </div>
+    </div>
+
+    <nav class="nav" aria-label="Main navigation">
+      <div class="nav-section">OPERATIONS</div>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="grid"></span><span class="nav-label">Dashboard</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="receipt"></span><span class="nav-label">Billing</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="screen"></span><span class="nav-label">Kitchen Display</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="clipboard"></span><span class="nav-label">Kitchen KOT</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="book"></span><span class="nav-label">Menu</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="door"></span><span class="nav-label">Rooms</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="users"></span><span class="nav-label">Customers</span></a>
+
+      <div class="nav-section">FINANCE</div>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="receipt"></span><span class="nav-label">Receipt</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="wallet"></span><span class="nav-label">Payments</span></a>
+      <a class="nav-item active" href="#" aria-current="page"><span class="nav-icon" data-icon="calculator"></span><span class="nav-label">Income &amp; Expenses</span></a>
+
+      <div class="nav-section">INSIGHTS</div>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="calendar"></span><span class="nav-label">Day Book</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="chart"></span><span class="nav-label">Sales Analysis</span></a>
+
+      <div class="nav-section">SYSTEM</div>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="box"></span><span class="nav-label">Catalog</span></a>
+      <a class="nav-item" href="#"><span class="nav-icon" data-icon="printer"></span><span class="nav-label">Printer Settings</span></a>
+    </nav>
+
+    <div class="sidebar-bottom">
+      <div class="user-card">
+        <div class="avatar">H</div>
+        <div class="user-meta">
+          <strong>Hotel Administrator</strong>
+          <span>ADMIN</span>
+        </div>
+      </div>
+      <button class="signout" id="sidebar-signout" type="button">Sign out</button>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="topbar-logo">AH</div>
+        <div class="topbar-title">
+          <strong>ARATI HOTEL · KHANDBARI</strong>
+          <span>Front Office</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="clock" id="clock">00:00:00</div>
+        <div class="date-stack">
+          <strong id="nepali-date">—</strong>
+          <span id="english-date">—</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="admin-button" id="admin-toggle" type="button" aria-expanded="false">Admin <span aria-hidden="true">▾</span></button>
+        <div class="admin-menu" id="admin-menu" hidden>
+          <button type="button" data-admin-action="Profile">Profile</button>
+          <button type="button" data-admin-action="Switch user">Switch user</button>
+          <button type="button" data-admin-action="Sign out">Sign out</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="page-heading">
+        <div class="title-wrap">
+          <div class="title-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="5" y="2.5" width="14" height="19" rx="2"></rect>
+              <path d="M8.5 7h7M8.5 11h2M13.5 11h2M8.5 15h2M13.5 15h2M8.5 19h7"></path>
+            </svg>
+          </div>
+          <div>
+            <h1>Income &amp; Expenses</h1>
+            <p class="heading-subtitle">Daily entry sheet · Aarati Hotel, Khandbari</p>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <input class="date-picker" id="business-date" type="date" aria-label="Business date">
+          <button class="btn btn-green" id="import-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3"></path></svg>
+            Import Excel
+          </button>
+          <button class="btn btn-outline" id="export-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3m0 0 4 4m-4-4L8 7M4 17v3h16v-3"></path></svg>
+            Export Excel
+          </button>
+          <button class="btn btn-ghost" id="print-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6M6 18H4v-6h16v6h-2M8 14h8v7H8z"></path></svg>
+            Print
+          </button>
+        </div>
+      </section>
+
+      <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+      <!-- Income ledger -->
+      <section class="ledger-card" aria-labelledby="income-heading">
+        <div class="card-header">
+          <div class="round-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"></path></svg>
+          </div>
+          <h2 id="income-heading">Income</h2>
+          <div class="total-pill" id="income-total">Total: 0.00</div>
+        </div>
+        <div class="table-scroll">
+          <table id="income-table" data-kind="income">
+            <thead>
+              <tr><th>#</th><th>Description</th><th class="amount-column">Amount (NPR)</th><th>Remarks</th><th></th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="row-tools">
+          <form class="quick-add" data-kind="income" autocomplete="off">
+            <input class="qa-desc" list="income-suggestions" placeholder="Description" aria-label="New income description">
+            <input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New income amount">
+            <input class="qa-remarks" placeholder="Remarks" aria-label="New income remarks">
+            <button class="btn btn-outline" type="submit">Add</button>
+          </form>
+          <button class="add-item" type="button" data-kind="income">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+            Add Income Item
+          </button>
+        </div>
+      </section>
+
+      <!-- Expenses ledger -->
+      <section class="ledger-card" aria-labelledby="expenses-heading">
+        <div class="card-header">
+          <div class="round-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m0 0 5-5m-5 5-5-5"></path></svg>
+          </div>
+          <h2 id="expenses-heading">Expenses</h2>
+          <div class="total-pill" id="expense-total">Total: 0.00</div>
+        </div>
+        <div class="table-scroll">
+          <table id="expense-table" data-kind="expenses">
+            <thead>
+              <tr><th>#</th><th>Description</th><th class="amount-column">Amount (NPR)</th><th>Remarks</th><th></th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="row-tools">
+          <form class="quick-add" data-kind="expenses" autocomplete="off">
+            <input class="qa-desc" list="expense-suggestions" placeholder="Description" aria-label="New expense description">
+            <input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New expense amount">
+            <input class="qa-remarks" placeholder="Remarks" aria-label="New expense remarks">
+            <button class="btn btn-outline" type="submit">Add</button>
+          </form>
+          <button class="add-item" type="button" data-kind="expenses">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+            Add Expense Item
+          </button>
+        </div>
+      </section>
+
+      <section class="net-card" aria-label="Net balance">
+        <div class="net-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16M6 17v-5M11 17V7M16 17v-8M21 17v-3"></path></svg>
+        </div>
+        <div>
+          <div class="net-label">Net Balance</div>
+          <div class="net-hint">Total Income − Total Expenses</div>
+        </div>
+        <div class="net-value" id="net-balance">Rs. 0.00</div>
+      </section>
+
+      <div class="action-row">
+        <button class="btn btn-danger-ghost" id="reset-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v6h6M20 20v-6h-6M5.5 15a7.5 7.5 0 0 0 12.9 1.7M18.5 9A7.5 7.5 0 0 0 5.6 7.3"></path></svg>
+          Reset
+        </button>
+        <button class="btn btn-primary" id="save-btn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5zM8 3v6h8V3M8 21v-7h8v7"></path></svg>
+          Save
+        </button>
+      </div>
+    </main>
+  </div>
+
+  <datalist id="income-suggestions"></datalist>
+  <datalist id="expense-suggestions"></datalist>
+  <input type="file" id="import-file" accept=".xlsx,.csv" hidden>
+
+  <!-- Import preview is shown before any table is overwritten. -->
+  <div class="modal-backdrop" id="import-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+      <div class="modal-header">
+        <h2 id="import-modal-title">Preview imported entries</h2>
+        <p id="import-modal-note">Review the rows below, then confirm to replace the current sheet.</p>
+      </div>
+      <div class="modal-body">
+        <div class="preview-grid">
+          <div class="preview-stat"><span>Income rows</span><strong id="preview-income-count">0</strong></div>
+          <div class="preview-stat"><span>Expense rows</span><strong id="preview-expense-count">0</strong></div>
+        </div>
+        <table class="preview-table">
+          <thead><tr><th>Sheet</th><th>#</th><th>Description</th><th>Amount</th><th>Remarks</th><th>Type</th></tr></thead>
+          <tbody id="preview-rows"></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="import-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="import-confirm" type="button">Confirm import</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* ---------- Static template and storage keys ---------- */
+
+      const DEFAULT_ROWS = {
+        income: ["Room Revenue", "Fooding", "Drinks", "Final / Grand"],
+        expenses: ["Grocery", "Salary", "Bank Int.", "Egg", "Oil", "Vet"],
+      };
+
+      const STORAGE_PREFIX = "aarati-income-expenses:v1";
+      const SUGGESTIONS_KEY = STORAGE_PREFIX + ":suggestions";
+
+      const ICONS = {
+        grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>',
+        receipt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
+        screen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+        clipboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2h6v2M8 9h8M8 13h8M8 17h5"/></svg>',
+        book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h6a3 3 0 0 1 3 3v13a3 3 0 0 0-3-3H4zM20 4h-6a3 3 0 0 0-3 3v13a3 3 0 0 1 3-3h6z"/></svg>',
+        door: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 21h16M6 21V3h12v18M10 12h.01"/></svg>',
+        users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0M16 6a3 3 0 0 1 0 6M18 20a5 5 0 0 0-2-4"/></svg>',
+        wallet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="14" rx="2"/><path d="M3 10h18M16 15h2"/></svg>',
+        calculator: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M8 6h8M8 11h2M14 11h2M8 16h2M14 16h2M8 20h8"/></svg>',
+        calendar: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>',
+        chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20h16M6 17V9M11 17V4M16 17v-7M21 17v-3"/></svg>',
+        box: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 2 9 5-9 5-9-5zM3 7v10l9 5 9-5V7M12 12v10"/></svg>',
+        printer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 9V3h12v6M6 18H4v-6h16v6h-2M8 14h8v7H8z"/></svg>',
+        trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/></svg>',
+      };
+
+      const el = {
+        date: document.getElementById("business-date"),
+        incomeBody: document.querySelector("#income-table tbody"),
+        expenseBody: document.querySelector("#expense-table tbody"),
+        incomeTotal: document.getElementById("income-total"),
+        expenseTotal: document.getElementById("expense-total"),
+        netBalance: document.getElementById("net-balance"),
+        toastRegion: document.getElementById("toast-region"),
+        importFile: document.getElementById("import-file"),
+        importModal: document.getElementById("import-modal"),
+      };
+
+      let nextId = 1;
+      let dirty = false;
+      let pendingImport = null;
+
+      const state = {
+        date: todayISO(),
+        income: [],
+        expenses: [],
+      };
+
+      /* ---------- Date helpers ---------- */
+
+      function todayISO() {
+        const now = new Date();
+        const offset = now.getTimezoneOffset() * 60000;
+        return new Date(now.getTime() - offset).toISOString().slice(0, 10);
+      }
+
+      function nepalDigits(value) {
+        return String(value).replace(/[0-9]/g, (digit) => "०१२३४५६७८९"[Number(digit)]);
+      }
+
+      function updateClock() {
+        const now = new Date();
+        document.getElementById("clock").textContent = now.toLocaleTimeString("en-GB", { hour12: false });
+
+        try {
+          const parts = new Intl.DateTimeFormat("ne-NP-u-ca-nepali", {
+            day: "numeric", month: "long", year: "numeric",
+          }).formatToParts(now);
+          const get = (type) => parts.find((part) => part.type === type)?.value || "";
+          document.getElementById("nepali-date").textContent = `${get("day")} ${get("month")} ${get("year")}`;
+        } catch (error) {
+          document.getElementById("nepali-date").textContent = nepaliDigits(now.getDate());
+        }
+
+        document.getElementById("english-date").textContent = now.toLocaleDateString("en-GB", {
+          weekday: "long", day: "numeric", month: "long", year: "numeric",
+        });
+      }
+
+      /* ---------- Sheet state ---------- */
+
+      function blankRows(kind) {
+        return DEFAULT_ROWS[kind].map((description) => ({
+          id: nextId++, description, amount: 0, remarks: "", custom: false,
+        }));
+      }
+
+      function blankSheet(date) {
+        nextId = 1;
+        return { date, income: blankRows("income"), expenses: blankRows("expenses") };
+      }
+
+      function storageKey(date) {
+        return `${STORAGE_PREFIX}:${date}`;
+      }
+
+      function normalizeRows(kind, rows) {
+        const defaults = DEFAULT_ROWS[kind].map((description) => ({
+          id: nextId++, description, amount: 0, remarks: "", custom: false,
+        }));
+        const lookup = new Map(defaults.map((row) => [row.description.toLowerCase(), row]));
+
+        for (const raw of Array.isArray(rows) ? rows : []) {
+          const description = String(raw.description || "").trim();
+          const amount = toNumber(raw.amount);
+          const remarks = String(raw.remarks || "");
+          const match = lookup.get(description.toLowerCase());
+          if (match && !raw.custom) {
+            match.amount = amount;
+            match.remarks = remarks;
+          } else {
+            defaults.push({
+              id: nextId++,
+              description: description || "Custom item",
+              amount,
+              remarks,
+              custom: true,
+            });
+          }
+        }
+        return defaults;
+      }
+
+      function loadSheet(date) {
+        const raw = localStorage.getItem(storageKey(date));
+        if (!raw) return blankSheet(date);
+
+        try {
+          nextId = 1;
+          const saved = JSON.parse(raw);
+          const sheet = {
+            date,
+            income: normalizeRows("income", saved.income),
+            expenses: normalizeRows("expenses", saved.expenses),
+          };
+          syncNextId();
+          return sheet;
+        } catch (error) {
+          toast("Saved sheet for this date could not be read. A blank sheet was loaded.", "warn");
+          return blankSheet(date);
+        }
+      }
+
+      function syncNextId() {
+        const ids = [...state.income, ...state.expenses].map((row) => Number(row.id) || 0);
+        nextId = Math.max(0, ...ids) + 1;
+      }
+
+      function markDirty() {
+        dirty = true;
+      }
+
+      function serializeSheet() {
+        const totals = totalsForSheet();
+        return {
+          date: state.date,
+          income: state.income.map(copyRow),
+          expenses: state.expenses.map(copyRow),
+          totalIncome: totals.income,
+          totalExpenses: totals.expenses,
+          netBalance: totals.net,
+        };
+      }
+
+      function copyRow(row) {
+        return {
+          id: row.id,
+          description: row.description,
+          amount: row.amount,
+          remarks: row.remarks,
+          ...(row.custom ? { custom: true } : {}),
+        };
+      }
+
+      /* ---------- Number and text helpers ---------- */
+
+      function sanitizeAmount(value) {
+        return String(value ?? "")
+          .replace(/,/g, "")
+          .replace(/[^\d.]/g, "")
+          .replace(/(\..*)\./g, "$1");
+      }
+
+      function toNumber(value) {
+        const clean = sanitizeAmount(value);
+        const parsed = Number(clean);
+        return Number.isFinite(parsed) ? parsed : 0;
+      }
+
+      function formatMoney(value) {
+        const amount = Number.isFinite(Number(value)) ? Number(value) : 0;
+        return amount.toLocaleString("en-US", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+      }
+
+      function totalsForSheet() {
+        const income = round2(state.income.reduce((sum, row) => sum + toNumber(row.amount), 0));
+        const expenses = round2(state.expenses.reduce((sum, row) => sum + toNumber(row.amount), 0));
+        return { income, expenses, net: round2(income - expenses) };
+      }
+
+      function round2(value) {
+        return Math.round((value + Number.EPSILON) * 100) / 100;
+      }
+
+      function esc(value) {
+        return String(value ?? "")
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      }
+
+      /* ---------- Rendering ---------- */
+
+      function renderTable(kind) {
+        const tbody = kind === "income" ? el.incomeBody : el.expenseBody;
+        const rows = state[kind];
+
+        tbody.innerHTML = rows.map((row, index) => `
+          <tr data-id="${row.id}" data-custom="${row.custom ? "true" : "false"}">
+            <td class="index-cell">${index + 1}</td>
+            <td class="description-cell">
+              <input class="cell-input description-input" data-field="description" value="${esc(row.description)}"
+                ${row.custom ? `list="${kind}-suggestions"` : "readonly"} aria-label="${kind === "income" ? "Income" : "Expense"} description">
+            </td>
+            <td class="amount-cell">
+              <input class="cell-input amount-input" data-field="amount" inputmode="decimal"
+                value="${esc(formatMoney(row.amount))}" aria-label="${kind === "income" ? "Income" : "Expense"} amount">
+            </td>
+            <td class="remarks-cell">
+              <input class="cell-input remarks-input" data-field="remarks" value="${esc(row.remarks)}" aria-label="Remarks">
+            </td>
+            <td class="action-cell">
+              ${row.custom ? `<button class="delete-row" type="button" title="Delete row" aria-label="Delete row">${ICONS.trash}</button>` : ""}
+            </td>
+          </tr>
+        `).join("");
+
+        updateTotals();
+      }
+
+      function renderSuggestions() {
+        const saved = readSuggestions();
+        document.getElementById("income-suggestions").innerHTML = saved.income
+          .map((value) => `<option value="${esc(value)}"></option>`).join("");
+        document.getElementById("expense-suggestions").innerHTML = saved.expenses
+          .map((value) => `<option value="${esc(value)}"></option>`).join("");
+      }
+
+      function readSuggestions() {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(SUGGESTIONS_KEY) || "{}");
+          return {
+            income: Array.isArray(parsed.income) ? parsed.income : [],
+            expenses: Array.isArray(parsed.expenses) ? parsed.expenses : [],
+          };
+        } catch (error) {
+          return { income: [], expenses: [] };
+        }
+      }
+
+      function rememberSuggestion(kind, description) {
+        const clean = description.trim();
+        if (!clean) return;
+        const saved = readSuggestions();
+        const list = saved[kind];
+        const index = list.findIndex((item) => item.toLowerCase() === clean.toLowerCase());
+        if (index >= 0) list.splice(index, 1);
+        list.unshift(clean);
+        saved[kind] = list.slice(0, 40);
+        localStorage.setItem(SUGGESTIONS_KEY, JSON.stringify(saved));
+        renderSuggestions();
+      }
+
+      function updateTotals() {
+        const totals = totalsForSheet();
+        el.incomeTotal.textContent = `Total: ${formatMoney(totals.income)}`;
+        el.expenseTotal.textContent = `Total: ${formatMoney(totals.expenses)}`;
+        el.netBalance.textContent = `Rs. ${formatMoney(totals.net)}`;
+        el.netBalance.classList.toggle("positive", totals.net > 0);
+        el.netBalance.classList.toggle("negative", totals.net < 0);
+      }
+
+      function rowFromEvent(event) {
+        const tr = event.target.closest("tr[data-id]");
+        if (!tr) return null;
+        const table = tr.closest("table");
+        const kind = table.dataset.kind;
+        const row = state[kind].find((item) => item.id === Number(tr.dataset.id));
+        return row ? { kind, row, tr, table } : null;
+      }
+
+      function focusAmount(kind, index) {
+        const input = document.querySelector(`#${kind === "income" ? "income-table" : "expense-table"} tbody tr:nth-child(${index + 1}) .amount-input`);
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }
+
+      function focusDescription(kind, index) {
+        const input = document.querySelector(`#${kind === "income" ? "income-table" : "expense-table"} tbody tr:nth-child(${index + 1}) .description-input`);
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      }
+
+      /* ---------- Row actions ---------- */
+
+      function addRow(kind, options = {}) {
+        const row = { id: nextId++, description: "", amount: 0, remarks: "", custom: true };
+        state[kind].push(row);
+        markDirty();
+        renderTable(kind);
+        if (options.focusDescription) {
+          focusDescription(kind, state[kind].length - 1);
+        } else {
+          focusAmount(kind, state[kind].length - 1);
+        }
+        return row;
+      }
+
+      function deleteRow(kind, id) {
+        const index = state[kind].findIndex((row) => row.id === id);
+        if (index < 0 || !state[kind][index].custom) return;
+        if (!window.confirm("Delete this custom row?")) return;
+        state[kind].splice(index, 1);
+        markDirty();
+        renderTable(kind);
+      }
+
+      function resetSheet() {
+        if (!window.confirm("Reset this sheet? All amounts and remarks will be cleared and custom rows removed.")) return;
+        const date = state.date;
+        const fresh = blankSheet(date);
+        state.date = fresh.date;
+        state.income = fresh.income;
+        state.expenses = fresh.expenses;
+        markDirty();
+        renderTable("income");
+        renderTable("expenses");
+        focusAmount("income", 0);
+        toast("Sheet reset to the default template.", "warn");
+      }
+
+      function saveSheet() {
+        localStorage.setItem(storageKey(state.date), JSON.stringify(serializeSheet()));
+        dirty = false;
+        toast(`Saved entry for ${state.date}.`);
+      }
+
+      /* ---------- Toast and modal ---------- */
+
+      function toast(message, type = "success") {
+        const node = document.createElement("div");
+        node.className = `toast ${type}`;
+        node.textContent = message;
+        el.toastRegion.appendChild(node);
+        window.setTimeout(() => node.remove(), 3600);
+      }
+
+      function showImportModal(imported) {
+        pendingImport = imported;
+        document.getElementById("preview-income-count").textContent = String(imported.income.length);
+        document.getElementById("preview-expense-count").textContent = String(imported.expenses.length);
+
+        const previewRows = [
+          ...imported.income.map((row, index) => ({ sheet: "Income", index: index + 1, ...row })),
+          ...imported.expenses.map((row, index) => ({ sheet: "Expenses", index: index + 1, ...row })),
+        ];
+        document.getElementById("preview-rows").innerHTML = previewRows.slice(0, 20).map((row) => `
+          <tr>
+            <td>${esc(row.sheet)}</td>
+            <td>${row.index}</td>
+            <td>${esc(row.description)}</td>
+            <td>${formatMoney(row.amount)}</td>
+            <td>${esc(row.remarks)}</td>
+            <td><span class="badge ${row.custom ? "custom" : ""}">${row.custom ? "Custom" : "Default"}</span></td>
+          </tr>
+        `).join("") || `<tr><td colspan="6">No rows found.</td></tr>`;
+
+        el.importModal.hidden = false;
+        document.getElementById("import-confirm").focus();
+      }
+
+      function closeImportModal() {
+        el.importModal.hidden = true;
+        pendingImport = null;
+        el.importFile.value = "";
+      }
+
+      /* ---------- Excel import / export ---------- */
+
+      function excelReady() {
+        if (typeof XLSX === "undefined") {
+          toast("Excel library is unavailable. Check your internet connection and retry.", "error");
+          return false;
+        }
+        return true;
+      }
+
+      function exportWorkbook() {
+        if (!excelReady()) return;
+        const totals = totalsForSheet();
+        const workbook = XLSX.utils.book_new();
+
+        const incomeRows = [
+          ["#", "Description", "Amount (NPR)", "Remarks"],
+          ...state.income.map((row, index) => [index + 1, row.description, toNumber(row.amount), row.remarks]),
+          ["", "Total", totals.income, ""],
+          ["", "Net Balance", totals.net, ""],
+        ];
+        const expenseRows = [
+          ["#", "Description", "Amount (NPR)", "Remarks"],
+          ...state.expenses.map((row, index) => [index + 1, row.description, toNumber(row.amount), row.remarks]),
+          ["", "Total", totals.expenses, ""],
+          ["", "Net Balance", totals.net, ""],
+        ];
+
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(incomeRows), "Income");
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(expenseRows), "Expenses");
+        XLSX.writeFile(workbook, `income-expenses-${state.date}.xlsx`);
+        toast(`Exported ${state.date}.xlsx.`);
+      }
+
+      function parseSheetRows(sheet, kind) {
+        const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", blankrows: false });
+        if (!matrix.length) return [];
+
+        const headerIndex = matrix.findIndex((row) => row.some((cell) => String(cell).trim().toLowerCase() === "description"));
+        const header = headerIndex >= 0 ? matrix[headerIndex] : ["#", "Description", "Amount (NPR)", "Remarks"];
+        const findColumn = (...names) => header.findIndex((cell) => names.includes(String(cell).trim().toLowerCase()));
+        const descIndex = findColumn("description", "particulars", "item");
+        const amountIndex = findColumn("amount (npr)", "amount", "npr", "rs");
+        const remarksIndex = findColumn("remarks", "remark", "note", "notes");
+        const start = headerIndex >= 0 ? headerIndex + 1 : 0;
+
+        const parsed = [];
+        for (let i = start; i < matrix.length; i += 1) {
+          const source = matrix[i] || [];
+          const description = String(source[descIndex >= 0 ? descIndex : 1] || "").trim();
+          const lower = description.toLowerCase();
+          if (!description || lower.startsWith("total") || lower.includes("net balance") || lower === "description") continue;
+          parsed.push({
+            description,
+            amount: toNumber(source[amountIndex >= 0 ? amountIndex : 2]),
+            remarks: String(source[remarksIndex >= 0 ? remarksIndex : 3] || ""),
+            custom: !DEFAULT_ROWS[kind].some((name) => name.toLowerCase() === lower),
+          });
+        }
+        return parsed;
+      }
+
+      async function handleImportFile(file) {
+        if (!excelReady()) return;
+        try {
+          const isCsv = file.name.toLowerCase().endsWith(".csv");
+          const data = isCsv
+            ? await file.text()
+            : await file.arrayBuffer();
+          const workbook = XLSX.read(data, { type: isCsv ? "string" : "array" });
+
+          const incomeSheet = workbook.Sheets["Income"] || workbook.Sheets[workbook.SheetNames[0]];
+          const expenseSheet = workbook.Sheets["Expenses"] || workbook.Sheets[workbook.SheetNames[1]] || incomeSheet;
+
+          showImportModal({
+            income: parseSheetRows(incomeSheet, "income"),
+            expenses: parseSheetRows(expenseSheet, "expenses"),
+          });
+        } catch (error) {
+          toast("That file could not be read as Excel or CSV.", "error");
+          el.importFile.value = "";
+        }
+      }
+
+      function applyImport() {
+        if (!pendingImport) return;
+        nextId = 1;
+        state.income = normalizeRows("income", pendingImport.income);
+        state.expenses = normalizeRows("expenses", pendingImport.expenses);
+        syncNextId();
+        markDirty();
+        renderTable("income");
+        renderTable("expenses");
+        closeImportModal();
+        toast("Imported rows loaded. Review and save when ready.", "warn");
+      }
+
+      /* ---------- Event wiring ---------- */
+
+      document.querySelectorAll(".nav-icon[data-icon]").forEach((node) => {
+        node.innerHTML = ICONS[node.dataset.icon] || "";
+      });
+
+      document.addEventListener("focusin", (event) => {
+        if (event.target.matches(".cell-input")) event.target.select();
+      });
+
+      document.querySelectorAll("table[data-kind]").forEach((table) => {
+        const kind = table.dataset.kind;
+
+        table.addEventListener("input", (event) => {
+          const found = rowFromEvent(event);
+          if (!found || !event.target.matches(".cell-input")) return;
+          const field = event.target.dataset.field;
+
+          if (field === "amount") {
+            const clean = sanitizeAmount(event.target.value);
+            if (event.target.value !== clean) event.target.value = clean;
+            found.row.amount = toNumber(clean);
+          } else {
+            found.row[field] = event.target.value;
+            if (field === "description" && found.row.custom) rememberSuggestion(kind, event.target.value);
+          }
+          markDirty();
+          updateTotals();
+        });
+
+        table.addEventListener("focusout", (event) => {
+          if (!event.target.matches(".amount-input")) return;
+          const found = rowFromEvent(event);
+          if (!found) return;
+          event.target.value = formatMoney(found.row.amount);
+        });
+
+        table.addEventListener("keydown", (event) => {
+          const found = rowFromEvent(event);
+          if (!found) return;
+
+          if (event.ctrlKey && event.key === "Enter") {
+            event.preventDefault();
+            addRow(kind, { focusDescription: true });
+            return;
+          }
+
+          if (event.ctrlKey && event.key === "Delete" && found.row.custom) {
+            event.preventDefault();
+            deleteRow(kind, found.row.id);
+            return;
+          }
+
+          if (!event.target.matches(".amount-input")) {
+            if (event.target.matches(".description-input") && event.key === "Enter" && found.row.custom) {
+              event.preventDefault();
+              const index = state[kind].findIndex((row) => row.id === found.row.id);
+              focusAmount(kind, index);
+            }
+            return;
+          }
+
+          if (event.key === "Enter") {
+            event.preventDefault();
+            const index = state[kind].findIndex((row) => row.id === found.row.id);
+            if (index === state[kind].length - 1) {
+              addRow(kind);
+            } else {
+              focusAmount(kind, index + 1);
+            }
+          } else if (event.key === "ArrowDown") {
+            event.preventDefault();
+            const index = state[kind].findIndex((row) => row.id === found.row.id);
+            if (index < state[kind].length - 1) focusAmount(kind, index + 1);
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            const index = state[kind].findIndex((row) => row.id === found.row.id);
+            if (index > 0) focusAmount(kind, index - 1);
+          } else if (event.key === "Tab" && !event.shiftKey) {
+            event.preventDefault();
+            const index = state[kind].findIndex((row) => row.id === found.row.id);
+            if (index === state[kind].length - 1) {
+              addRow(kind);
+            } else {
+              focusAmount(kind, index + 1);
+            }
+          }
+        });
+
+        table.addEventListener("click", (event) => {
+          if (!event.target.closest(".delete-row")) return;
+          const found = rowFromEvent(event);
+          if (found) deleteRow(kind, found.row.id);
+        });
+      });
+
+      document.querySelectorAll(".quick-add").forEach((form) => {
+        const kind = form.dataset.kind;
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const desc = form.querySelector(".qa-desc");
+          const amount = form.querySelector(".qa-amount");
+          const remarks = form.querySelector(".qa-remarks");
+          const description = desc.value.trim();
+          if (!description) {
+            toast("Description is required.", "error");
+            desc.focus();
+            return;
+          }
+          state[kind].push({
+            id: nextId++,
+            description,
+            amount: toNumber(amount.value),
+            remarks: remarks.value,
+            custom: true,
+          });
+          rememberSuggestion(kind, description);
+          markDirty();
+          renderTable(kind);
+          desc.value = "";
+          amount.value = "";
+          remarks.value = "";
+          desc.focus();
+        });
+      });
+
+      document.querySelectorAll(".add-item").forEach((button) => {
+        button.addEventListener("click", () => addRow(button.dataset.kind, { focusDescription: true }));
+      });
+
+      el.date.addEventListener("change", () => {
+        if (dirty && !window.confirm("You have unsaved changes. Leave this sheet without saving?")) {
+          el.date.value = state.date;
+          return;
+        }
+        state.date = el.date.value;
+        const loaded = loadSheet(state.date);
+        state.income = loaded.income;
+        state.expenses = loaded.expenses;
+        dirty = false;
+        renderTable("income");
+        renderTable("expenses");
+      });
+
+      document.getElementById("save-btn").addEventListener("click", saveSheet);
+      document.getElementById("reset-btn").addEventListener("click", resetSheet);
+      document.getElementById("export-btn").addEventListener("click", exportWorkbook);
+      document.getElementById("print-btn").addEventListener("click", () => window.print());
+      document.getElementById("import-btn").addEventListener("click", () => el.importFile.click());
+      document.getElementById("import-cancel").addEventListener("click", closeImportModal);
+      document.getElementById("import-confirm").addEventListener("click", applyImport);
+      el.importFile.addEventListener("change", () => {
+        if (el.importFile.files?.[0]) handleImportFile(el.importFile.files[0]);
+      });
+
+      document.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          saveSheet();
+        }
+        if (event.key === "Escape" && !el.importModal.hidden) closeImportModal();
+      });
+
+      window.addEventListener("beforeunload", (event) => {
+        if (!dirty) return;
+        event.preventDefault();
+        event.returnValue = "";
+      });
+
+      const adminToggle = document.getElementById("admin-toggle");
+      const adminMenu = document.getElementById("admin-menu");
+      adminToggle.addEventListener("click", () => {
+        adminMenu.hidden = !adminMenu.hidden;
+        adminToggle.setAttribute("aria-expanded", String(!adminMenu.hidden));
+      });
+      adminMenu.addEventListener("click", (event) => {
+        const action = event.target.dataset.adminAction;
+        if (!action) return;
+        adminMenu.hidden = true;
+        adminToggle.setAttribute("aria-expanded", "false");
+        toast(`${action} is available in the full Hotel app.`);
+      });
+      document.getElementById("sidebar-signout").addEventListener("click", () => toast("Sign out is available in the full Hotel app."));
+
+      /* ---------- Initial paint ---------- */
+
+      el.date.value = state.date;
+      const loaded = loadSheet(state.date);
+      state.income = loaded.income;
+      state.expenses = loaded.expenses;
+      renderSuggestions();
+      renderTable("income");
+      renderTable("expenses");
+      updateClock();
+      window.setInterval(updateClock, 1000);
+      dirty = false;
+      focusAmount("income", 0);
+    })();
+  </script>
+</body>
+</html>

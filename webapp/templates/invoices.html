@@ -53,7 +53,7 @@
             {% else %}
             <a href="/billing/invoices/{{ invoice.id }}/print" class="btn-amber !px-3 !py-1.5 !text-xs"><span class="nav-icon" style="width:.85rem;height:.85rem;font-size:.85rem;color:inherit;"><i class="ph ph-eye"></i></span>View</a>
             {% endif %}
-            <details class="row-menu ml-1 inline-block align-middle"><summary aria-label="More receipt actions">⋯</summary><div class="row-menu-panel">
+            <details class="row-menu ml-1 inline-block align-middle"><summary class="receipt-actions-summary" aria-label="Open receipt actions"><i class="ph ph-list"></i><span>Actions</span></summary><div class="row-menu-panel">
               {% if invoice.status != 'draft' %}<a href="/billing/invoices/{{ invoice.id }}/pdf" title="Download receipt PDF"><span class="nav-icon" style="width:.85rem;height:.85rem;font-size:.85rem;color:inherit;"><i class="ph ph-download-simple"></i></span> Download PDF</a>{% endif %}
               <a href="/billing/invoices/{{ invoice.id }}/receipt" title="Print thermal receipt"><span class="nav-icon" style="width:.85rem;height:.85rem;font-size:.85rem;color:inherit;"><i class="ph ph-printer"></i></span> Print receipt</a>
               <a href="/billing/invoices/{{ invoice.id }}/receipt.pdf" title="Download receipt PDF"><span class="nav-icon" style="width:.85rem;height:.85rem;font-size:.85rem;color:inherit;"><i class="ph ph-download-simple"></i></span> Receipt PDF</a>

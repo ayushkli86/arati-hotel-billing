@@ -198,6 +198,9 @@ def seed_demo_data() -> None:
 
 if __name__ == "__main__":
     seed_demo_data()
+    from .seed_menu import seed_complete_menu
+
+    seed_complete_menu()
     if _is_production():
         print("Production setup ready. The initial administrator must change the password on first login.")
     else:

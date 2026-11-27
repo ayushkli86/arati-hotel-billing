@@ -45,4 +45,10 @@ DEFAULT_SETTINGS = [
     ("backup_dir", ""),
     ("backup_hour", "02:00"),
     ("backup_retention_days", "30"),
+    # --- income & expenses accounting ---------------------------------------
+    ("accounting_auto_close_enabled", "1"),
+    ("accounting_close_time", "00:01"),
+    ("accounting_catchup_days", "14"),
+    ("expenses_staff_write", "0"),
+    ("bank_opening_balance", "0"),
 ]

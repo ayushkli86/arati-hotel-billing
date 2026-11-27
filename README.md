@@ -76,7 +76,7 @@ A separate FastAPI application is available in [`webapp/`](webapp/README.md). It
 ./run_web.sh
 ```
 
-`run_web.sh` creates `.venv-web`, installs `webapp/requirements.txt`, runs the base seed (`python -m webapp.seed`), and starts Uvicorn. To apply the latest full restaurant menu after seeding, run from the repo root with the same environment:
+`run_web.sh` creates `.venv-web`, installs `webapp/requirements.txt`, runs the complete idempotent seed (`python -m webapp.seed`), and starts Uvicorn. The separate menu command remains available when updating an existing installation:
 
 ```bash
 .venv-web/bin/python -m webapp.seed_menu

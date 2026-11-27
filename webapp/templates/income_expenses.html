@@ -1,0 +1,228 @@
+{% extends "base.html" %}
+{% set active_page = 'income-expenses' %}
+{% block title %}Income & Expenses{% endblock %}
+{% block header_title %}Income & Expenses{% endblock %}
+{% block extra_head %}
+<link rel="stylesheet" href="/static/income_expenses.css?v=2">
+<script src="/static/js/income_expenses.js?v=3" defer></script>
+{% endblock %}
+{% block content %}
+{% set xp_can_write = can_write and report.summary.status != 'closed' %}
+<div class="xp-page">
+  <script type="application/json" id="xp-config">
+  {
+    "csrfToken": {{ csrf_token|tojson }},
+    "businessDate": {{ business_date|tojson }},
+    "canWrite": {{ xp_can_write|tojson }},
+    "status": {{ report.summary.status|tojson }},
+    "incomeTotal": {{ report.summary.net_income|tojson }},
+    "expenseTotal": {{ report.summary.expenses|tojson }},
+    "previousDay": {{ previous_day|tojson }},
+    "nextDay": {{ next_day|tojson }},
+    "incomeRows": [
+      {% for row in income_table_rows %}
+      {{ row|tojson }}{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ],
+    "expenseRows": [
+      {% for row in report.expenses %}
+      {
+        "id": {{ row.id|tojson }},
+        "business_date": {{ row.business_date|tojson }},
+        "category_id": {{ row.category_id|tojson }},
+        "category": {{ row.category|tojson }},
+        "description": {{ row.description|tojson }},
+        "amount": {{ row.amount|tojson }},
+        "payment_method": {{ row.payment_method|tojson }},
+        "vendor": {{ row.vendor|tojson }},
+        "remarks": {{ row.remarks|tojson }},
+        "reference_no": {{ row.reference_no|tojson }}
+      }{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ],
+    "categories": [
+      {% for category in categories %}
+      {
+        "id": {{ category.id|tojson }},
+        "name": {{ category.name|tojson }},
+        "active": {{ category.active|tojson }}
+      }{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ],
+    "paymentMethods": [
+      {% for method in payment_methods %}
+      {{ method|tojson }}{{ "," if not loop.last else "" }}
+      {% endfor %}
+    ]
+  }
+  </script>
+
+  <section class="page-heading xp-no-print">
+    <div class="title-wrap">
+      <div class="title-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2.5" width="14" height="19" rx="2"></rect><path d="M8.5 7h7M8.5 11h2M13.5 11h2M8.5 15h2M13.5 15h2M8.5 19h7"></path></svg>
+      </div>
+      <div>
+        <h1>Income &amp; Expenses</h1>
+        <p class="heading-subtitle">Daily entry sheet · Aarati Hotel, Khandbari</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button class="btn btn-ghost day-nav-btn" id="prev-day-btn" type="button" data-date="{{ previous_day }}" aria-label="Previous day" title="Previous day">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <input class="date-picker" id="business-date" type="date" value="{{ business_date }}" aria-label="Business date">
+      <button class="btn btn-ghost day-nav-btn" id="next-day-btn" type="button" data-date="{{ next_day }}" aria-label="Next day" title="Next day">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </button>
+      {% if is_admin %}
+      <a class="btn btn-green" href="/income-expenses/import">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3"></path></svg>
+        Import Excel
+      </a>
+      {% else %}
+      <button class="btn btn-green" type="button" disabled title="Administrators only">Import Excel</button>
+      {% endif %}
+      <a class="btn btn-outline" href="/income-expenses/export.xlsx?date={{ business_date }}&amp;month={{ month }}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3m0 0 4 4m-4-4L8 7M4 17v3h16v-3"></path></svg>
+        Export Excel
+      </a>
+      <button class="btn btn-ghost" id="print-btn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6M6 18H4v-6h16v6h-2M8 14h8v7H8z"></path></svg>
+        Print
+      </button>
+    </div>
+  </section>
+
+  <div class="print-heading xp-print-only">
+    <strong>Income &amp; Expenses</strong>
+    <span>{{ business_date }}</span>
+  </div>
+
+  <div class="summary-strip">
+    <span class="status-pill">Status <strong>{{ report.summary.status|upper }}</strong></span>
+  </div>
+
+  <div class="toast-region" id="xp-toast-region" aria-live="polite"></div>
+
+  <section class="ledger-card" aria-labelledby="income-heading">
+    <div class="card-header">
+      <div class="round-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"></path></svg>
+      </div>
+      <h2 id="income-heading">Income</h2>
+      <span class="card-hint">Issued receipts &amp; manual entries · Grand Total below rows</span>
+    </div>
+    <div class="table-scroll">
+      <div class="ledger-grid" id="income-table" data-kind="income" role="table" aria-label="Income" style="--cols: 52px minmax(180px, 1.5fr) 150px minmax(180px, 1.5fr) 76px">
+        <div class="grid-row grid-head" role="row">
+          <div class="grid-cell index-cell" role="columnheader">#</div>
+          <div class="grid-cell" role="columnheader">Description</div>
+          <div class="grid-cell amount-column" role="columnheader">Amount (NPR)</div>
+          <div class="grid-cell" role="columnheader">Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+        </div>
+        <div class="grid-body" role="rowgroup">
+          {% if not income_table_rows %}
+          <div class="grid-row empty-state"><div class="grid-cell">No entries yet. Add your first item below.</div></div>
+          {% endif %}
+        </div>
+        <form class="quick-add grid-row xp-no-print" data-kind="income" role="row" autocomplete="off">
+          <div class="grid-cell index-cell"></div>
+          <div class="grid-cell"><input class="qa-desc" list="income-suggestions" placeholder="Description" aria-label="New income description" {{ "" if xp_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New income amount" {{ "" if xp_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New income remarks" {{ "" if xp_can_write else "disabled" }}></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add income row" {{ "" if xp_can_write else "disabled" }}>Add</button></div>
+        </form>
+        <div class="grid-row grand-total-row" role="row">
+          <div class="grid-cell index-cell" role="cell"></div>
+          <div class="grid-cell" role="cell">Grand Total</div>
+          <div class="grid-cell amount-cell total-amount" role="cell">0.00</div>
+          <div class="grid-cell" role="cell"></div>
+          <div class="grid-cell action-cell" role="cell"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="ledger-card" aria-labelledby="expenses-heading">
+    <div class="card-header">
+      <div class="round-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m0 0 5-5m-5 5-5-5"></path></svg>
+      </div>
+      <h2 id="expenses-heading">Expenses</h2>
+      <span class="card-hint">{{ "Editable · Ctrl+S to save" if xp_can_write else "Read-only" }} · Grand Total below rows</span>
+    </div>
+    <div class="table-scroll">
+      <div class="ledger-grid" id="expense-table" data-kind="expenses" role="table" aria-label="Expenses" style="--cols: 52px minmax(180px, 1.5fr) 150px minmax(180px, 1.5fr) 76px">
+        <div class="grid-row grid-head" role="row">
+          <div class="grid-cell index-cell" role="columnheader">#</div>
+          <div class="grid-cell" role="columnheader">Description</div>
+          <div class="grid-cell amount-column" role="columnheader">Amount (NPR)</div>
+          <div class="grid-cell" role="columnheader">Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+        </div>
+        <div class="grid-body" role="rowgroup">
+          {% if not report.expenses %}
+          <div class="grid-row empty-state"><div class="grid-cell">No entries yet. Add your first item below.</div></div>
+          {% endif %}
+        </div>
+        <form class="quick-add grid-row xp-no-print" data-kind="expenses" role="row" autocomplete="off">
+          <div class="grid-cell index-cell"></div>
+          <div class="grid-cell"><input class="qa-desc" list="expense-suggestions" placeholder="Description" aria-label="New expense description" {{ "" if xp_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New expense amount" {{ "" if xp_can_write else "disabled" }}></div>
+          <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New expense remarks" {{ "" if xp_can_write else "disabled" }}></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add expense row" {{ "" if xp_can_write else "disabled" }}>Add</button></div>
+        </form>
+        <div class="grid-row grand-total-row" role="row">
+          <div class="grid-cell index-cell" role="cell"></div>
+          <div class="grid-cell" role="cell">Grand Total</div>
+          <div class="grid-cell amount-cell total-amount" role="cell">0.00</div>
+          <div class="grid-cell" role="cell"></div>
+          <div class="grid-cell action-cell" role="cell"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="action-row xp-no-print">
+    <button class="btn btn-danger-ghost" id="reset-btn" type="button" {{ "" if xp_can_write else "disabled" }}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v6h6M20 20v-6h-6M5.5 15a7.5 7.5 0 0 0 12.9 1.7M18.5 9A7.5 7.5 0 0 0 5.6 7.3"></path></svg>
+      Reset
+    </button>
+    {% if is_admin %}
+      {% if report.summary.status != 'closed' %}
+      <form class="inline-form" method="post" action="/income-expenses/close">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="business_date" value="{{ business_date }}">
+        <input type="hidden" name="return_to" value="/income-expenses?date={{ business_date }}">
+        <button class="btn btn-outline" type="submit">Close Day</button>
+      </form>
+      {% else %}
+      <form class="inline-form reopen-form" method="post" action="/income-expenses/reopen">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="business_date" value="{{ business_date }}">
+        <input type="hidden" name="return_to" value="/income-expenses?date={{ business_date }}">
+        <label for="xp-reopen-reason">Reopen reason</label>
+        <input id="xp-reopen-reason" name="reason" placeholder="Reason required" aria-label="Reopen reason" required>
+        <button class="btn btn-outline" type="submit">Reopen Day</button>
+      </form>
+      {% endif %}
+    {% endif %}
+    <button class="btn btn-primary" id="save-btn" type="button" {{ "" if xp_can_write else "disabled" }}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5zM8 3v6h8V3M8 21v-7h8v7"></path></svg>
+      Save
+    </button>
+  </div>
+
+  <form id="xp-save-form" method="post" action="/income-expenses/expenses/save">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="business_date" value="{{ business_date }}">
+    <input type="hidden" name="income_rows_json" id="xp-income-rows-json" value="[]">
+    <input type="hidden" name="expense_rows_json" id="xp-expense-rows-json" value="[]">
+  </form>
+</div>
+
+<datalist id="income-suggestions"></datalist>
+<datalist id="expense-suggestions"></datalist>
+{% endblock %}
