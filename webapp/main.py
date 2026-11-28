@@ -3544,6 +3544,10 @@ def new_invoice_page(
             raise HTTPException(404, "Draft receipt not found.")
         _draft_access(draft, user)
         page_data["invoice_number"] = draft.invoice_number
+        room_ids_by_line = {
+            f"Room {room.number} - {room.type}": room.id
+            for room in page_data["rooms"]
+        }
         page_data["draft_kots"] = [
             _kot_dict(kot) for kot in db.scalars(
                 select(Kot).where(Kot.invoice_id == draft.id).order_by(Kot.id)
@@ -3573,7 +3577,13 @@ def new_invoice_page(
             "items": [
                 {
                     "key": f"draft_{item.id}",
-                    "room_id": draft.room_id if item.description.startswith("Room ") else None,
+                    # Older invoices only stored their first room on the
+                    # invoice header. Recover every room line when reopening
+                    # a draft so subsequent saves keep all stays linked.
+                    "room_id": (
+                        room_ids_by_line.get(item.description, draft.room_id)
+                        if item.description.startswith("Room ") else None
+                    ),
                     "description": item.description,
                     "short": item.description,
                     "quantity": float(item.quantity),
@@ -3943,34 +3953,67 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
         guest.address = str(form.get("guest_address", "")).strip()[:240]
         guest.pan_vat_number = str(form.get("guest_pan", "")).strip()[:80]
 
+        # A room selected in billing represents a check-in for this guest,
+        # including when the receipt is saved as a draft.  Drafts keep the
+        # stay open without assigning an invoice number, so the room remains
+        # editable and can be issued later from the same draft.
         stay_rows = []
-        if action not in {"draft"}:
-            for room_id in room_ids:
-                room = db.get(Room, room_id)
-                if room:
-                    if room.status == "available":
-                        stay = Stay(room_id=room.id, guest_id=guest.id,
-                                    check_in=check_in, check_out=check_out, status="checked_in",
-                                    business_date=_business_date(check_in).isoformat())
-                        room.status = "occupied"
-                        db.add(stay)
-                        db.flush()
-                        stay_rows.append(stay)
-                    elif room.status == "occupied":
-                        existing_stay = db.scalar(select(Stay).where(Stay.room_id == room.id, Stay.status == "checked_in"))
-                        if existing_stay and existing_stay.invoice_number:
-                            raise ValueError(
-                                f"Room {room.number} already has an open invoice "
-                                f"({existing_stay.invoice_number}). Complete or settle the "
-                                "checkout for that stay instead."
-                            )
-                        if existing_stay and existing_stay.guest_id != guest.id:
-                            raise ValueError(
-                                f"Room {room.number} is occupied by another guest. "
-                                "Check that guest out or start a new receipt for that stay."
-                            )
-                        if existing_stay:
-                            stay_rows.append(existing_stay)
+        for room_id in room_ids:
+            room = db.get(Room, room_id)
+            if room:
+                if room.status == "available":
+                    stay = Stay(
+                        room_id=room.id,
+                        guest_id=guest.id,
+                        check_in=check_in,
+                        check_out=check_out,
+                        expected_checkout=check_out,
+                        nights=nights,
+                        nightly_rate=room.nightly_rate,
+                        rate_per_night=room.nightly_rate,
+                        status="checked_in",
+                        room_number=room.number,
+                        guest_name=guest.full_name or guest.name,
+                        guest_phone=guest.phone or "",
+                        guest_email=guest.email or "",
+                        guest_address=guest.address or "",
+                        guest_pan=guest.pan_vat_number or "",
+                        business_date=_business_date(check_in).isoformat(),
+                        created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
+                        updated_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
+                        user_id=user.id,
+                    )
+                    room.status = "occupied"
+                    db.add(stay)
+                    db.flush()
+                    stay_rows.append(stay)
+                elif room.status == "occupied":
+                    existing_stay = db.scalar(select(Stay).where(Stay.room_id == room.id, Stay.status == "checked_in"))
+                    if existing_stay and existing_stay.invoice_number:
+                        raise ValueError(
+                            f"Room {room.number} already has an open invoice "
+                            f"({existing_stay.invoice_number}). Complete or settle the "
+                            "checkout for that stay instead."
+                        )
+                    if existing_stay and existing_stay.guest_id != guest.id:
+                        raise ValueError(
+                            f"Room {room.number} is occupied by another guest. "
+                            "Check that guest out or start a new receipt for that stay."
+                        )
+                    if existing_stay:
+                        # Keep an existing draft stay in sync if the guest
+                        # changes details before issuing the receipt.
+                        existing_stay.check_in = check_in
+                        existing_stay.check_out = check_out
+                        existing_stay.expected_checkout = check_out
+                        existing_stay.nights = nights
+                        existing_stay.guest_name = guest.full_name or guest.name
+                        existing_stay.guest_phone = guest.phone or ""
+                        existing_stay.guest_email = guest.email or ""
+                        existing_stay.guest_address = guest.address or ""
+                        existing_stay.guest_pan = guest.pan_vat_number or ""
+                        existing_stay.updated_at = local_now().astimezone(timezone.utc).replace(tzinfo=None)
+                        stay_rows.append(existing_stay)
 
         invoice = existing_draft or Invoice(invoice_number=_next_billing_number(db))
         invoice.guest = guest
