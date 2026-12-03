@@ -5,7 +5,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from webapp.database import SessionLocal
-from webapp.models import Guest, Invoice, Stay
+from webapp.models import Invoice, Stay
 from webapp.services import guest_service
 
 

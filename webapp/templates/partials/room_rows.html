@@ -10,6 +10,7 @@
     <div class="row-actions-menu" data-row-menu role="menu" hidden>
       {% if room.status == 'occupied' %}
       <button type="button" class="row-actions-item" role="menuitem" hx-get="/rooms/{{ room.id }}/checkout" hx-target="#modal-root" hx-swap="innerHTML">Checkout</button>
+      <button type="button" class="row-actions-item" role="menuitem" hx-get="/rooms/{{ room.id }}/extend" hx-target="#modal-root" hx-swap="innerHTML">Extend stay</button>
       <form method="post" action="/rooms/{{ room.id }}/cancel-checkin" onsubmit="const reason=prompt('Reason for undoing check-in:'); if(!reason || !reason.trim()) return false; this.querySelector('[name=cancel_reason]').value=reason.trim(); return confirm('Undo this check-in?')"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="cancel_reason"><button class="row-actions-item text-red-600" role="menuitem">Cancel check-in</button></form>
       {% elif room.status in ['available', 'reserved'] %}
       <button type="button" class="row-actions-item" role="menuitem" hx-get="/rooms/{{ room.id }}/checkin" hx-target="#modal-root" hx-swap="innerHTML">Check in</button>

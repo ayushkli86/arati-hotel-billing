@@ -249,7 +249,7 @@ def _data_quality(db: Session, start: str, end: str) -> dict:
         count, line_subtotal, line_discount = item_totals.get(
             invoice.id, (0, Decimal("0"), Decimal("0"))
         )
-        if invoice.status in {"issued", "paid"} and not count:
+        if invoice.status in {"issued", "partial", "paid"} and not count:
             missing_lines.append(record)
         calculated_total = (
             Decimal(str(invoice.net_subtotal or 0))
@@ -361,7 +361,7 @@ def _data_quality(db: Session, start: str, end: str) -> dict:
 
 def _forecast_availability(db: Session, end: str) -> dict:
     count = int(db.scalar(select(func.count(func.distinct(Invoice.bill_date))).where(
-        Invoice.status.in_(("issued", "paid")),
+        Invoice.status.in_(("issued", "partial", "paid")),
         Invoice.is_draft.is_(False),
         Invoice.bill_date <= end,
     )) or 0)

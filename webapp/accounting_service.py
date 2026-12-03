@@ -10,18 +10,16 @@ import logging
 import re
 import threading
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
-from typing import Any, Sequence
+from decimal import InvalidOperation
+from typing import Any, Callable, Sequence
 
 from openpyxl import load_workbook
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .database import SessionLocal
 from .groceries_service import list_bank, list_groceries, list_salaries
 from .income_service import (
-    INCOME_CATEGORIES,
-    PAYMENT_METHODS,
     ZERO,
     build_income,
     cents,
@@ -443,7 +441,8 @@ def audit(db: Session, user: User | None, action: str, entity: str, entity_id: s
 
 
 class AccountingCloseScheduler:
-    def __init__(self) -> None:
+    def __init__(self, stay_extension_callback: Callable[[Session], int] | None = None) -> None:
+        self.stay_extension_callback = stay_extension_callback
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -474,12 +473,19 @@ class AccountingCloseScheduler:
 
     def run_once(self) -> dict:
         with SessionLocal() as db:
+            auto_extended = 0
+            if self.stay_extension_callback is not None:
+                try:
+                    auto_extended = int(self.stay_extension_callback(db) or 0)
+                except Exception:
+                    db.rollback()
+                    _log.exception("Automatic stay extension failed")
             if _setting(db, "accounting_auto_close_enabled", "1") != "1":
-                return {"enabled": False}
+                return {"enabled": False, "auto_extended": auto_extended}
             close_time = _setting(db, "accounting_close_time", "00:01") or "00:01"
             now = local_now()
             if now.strftime("%H:%M") < close_time:
-                return {"enabled": True, "due": False}
+                return {"enabled": True, "due": False, "auto_extended": auto_extended}
             yesterday = (now.date() - timedelta(days=1)).isoformat()
             run = SchedulerRun(
                 job_name="daily_accounting_close", business_date=yesterday,
@@ -504,7 +510,8 @@ class AccountingCloseScheduler:
                 _log.exception("Accounting close run failed for %s", yesterday)
             run.finished_at = _now()
             db.commit()
-            return {"enabled": True, "due": True, "closed": closed}
+            return {"enabled": True, "due": True, "closed": closed,
+                    "auto_extended": auto_extended}
 
 
 def _parse_import_date(value: object) -> str:
@@ -697,6 +704,11 @@ def save_expense_rows(
             expense = db.get(Expense, expense_id)
             if expense is None:
                 raise ValueError(f"Expense #{expense_id} no longer exists.")
+            original_day = db.get(AccountingDay, expense.business_date)
+            if original_day and original_day.status == "closed" and not allow_closed:
+                raise ValueError(
+                    f"{expense.business_date} is closed. Ask an administrator to reopen it."
+                )
             before = {key: getattr(expense, key) for key in values}
             for key, value in values.items():
                 setattr(expense, key, value)
@@ -741,6 +753,11 @@ def save_manual_income_rows(
             income = db.get(ManualIncome, income_id)
             if income is None:
                 raise ValueError(f"Income #{income_id} no longer exists.")
+            original_day = db.get(AccountingDay, income.business_date)
+            if original_day and original_day.status == "closed" and not allow_closed:
+                raise ValueError(
+                    f"{income.business_date} is closed. Ask an administrator to reopen it."
+                )
             before = {key: getattr(income, key) for key in values}
             for key, value in values.items():
                 setattr(income, key, value)

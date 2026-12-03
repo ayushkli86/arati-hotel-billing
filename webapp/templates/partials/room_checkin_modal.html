@@ -20,7 +20,7 @@
         <label><span class="field-label"><i class="ph ph-id-card"></i>Citizenship No</span><input name="citizenship_no" maxlength="50" class="form-input" value="{{ citizenship_no_val|default('') }}" placeholder="Citizenship number"></label>
         <label class="sm:col-span-2"><span class="field-label"><i class="ph ph-map-pin"></i>Address</span><input name="address" maxlength="240" class="form-input" value="{{ address_val|default('') }}" placeholder="Guest address"></label>
         <label><span class="field-label"><i class="ph ph-calendar-blank"></i>Check-in</span><input required type="datetime-local" name="check_in" value="{{ now_local }}" class="form-input"></label>
-        <label><span class="field-label"><i class="ph ph-calendar-blank"></i>Check-out <span class="text-slate-400">(optional)</span></span><input type="datetime-local" name="check_out" value="{{ checkout_local }}" class="form-input"></label>
+        <label><span class="field-label"><i class="ph ph-calendar-blank"></i>Expected check-out</span><input required type="datetime-local" name="check_out" value="{{ checkout_local }}" class="form-input"></label>
       </div>
       <div class="flex justify-end gap-2 border-t border-slate-100 pt-4">
         <button type="button" class="btn-secondary" @click="$el.closest('[role=dialog]').parentElement.remove()">Cancel</button>

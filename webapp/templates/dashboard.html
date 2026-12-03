@@ -55,6 +55,7 @@
       <div class="kpi-row"><span class="kpi-row-label">Net sales</span><span class="kpi-row-value">{{ money(net) }}</span></div>
       <div class="kpi-row"><span class="kpi-row-label">Cash collected</span><span class="kpi-row-value" style="color:var(--accent-on-light);">{{ money(cash_today) }}</span></div>
       <div class="kpi-row"><span class="kpi-row-label">Receipts issued</span><span class="kpi-row-value">{{ invoice_count }}</span></div>
+      <div class="kpi-row"><span class="kpi-row-label">Yesterday's revenue</span><span class="kpi-row-value">{{ money(yesterday_revenue) }}</span></div>
     </div>
     <div class="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2.5">
       <span class="text-xs font-semibold text-slate-500 flex items-center gap-2"><i class="ph ph-bed" style="color:#2E5C3A;"></i>Room revenue today</span>
@@ -71,7 +72,7 @@
     </div>
     <div id="room-filter-chips" class="room-filter-group mb-4">
       {% for key, label in [('attention','Needs attention'),('occupied','Occupied'),('dirty','Dirty'),('available','Available'),('all','All rooms')] %}
-      <button class="room-filter-chip {% if room_filter == key %}room-filter-chip-active{% endif %}" hx-get="/dashboard/rooms?room_filter={{ key }}" hx-target="#room-table-body" hx-swap="innerHTML" onclick="document.querySelectorAll('#room-filter-chips .room-filter-chip').forEach(x=>x.classList.remove('room-filter-chip-active'));this.classList.add('room-filter-chip-active')"><i class="ph ph-{{ {'attention':'warning-circle','occupied':'bed','dirty':'broom','available':'key','all':'squares-four'}[key] }}"></i>{{ label }}</button>
+      <button type="button" class="room-filter-chip {% if room_filter == key %}room-filter-chip-active{% endif %}" hx-get="/dashboard/rooms?room_filter={{ key }}" hx-target="#room-table-body" hx-swap="innerHTML" onclick="document.querySelectorAll('#room-filter-chips .room-filter-chip').forEach(x=>x.classList.remove('room-filter-chip-active'));this.classList.add('room-filter-chip-active')"><i class="ph ph-{{ {'attention':'warning-circle','occupied':'bed','dirty':'broom','available':'key','all':'squares-four'}[key] }}"></i>{{ label }}</button>
       {% endfor %}
     </div>
     <div class="loading-region" data-loading-region="dashboard-rooms">

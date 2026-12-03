@@ -2,7 +2,25 @@
 {% extends "base.html" %}{% set active_page='billing' %}{% block title %}Create Receipt{% endblock %}
 {% block header_title %}Create Receipt{% endblock %}
 {% block content %}
-<style>#quick-action-bar{display:none!important}.billing-workspace .panel{padding:1rem}
+<style>
+#quick-action-bar{display:none!important}
+.billing-workspace .panel{padding:1rem}
+.billing-layout{display:grid;grid-template-columns:minmax(17rem,.78fr) minmax(0,1.85fr);align-items:stretch;gap:1rem}
+.billing-picker-column{min-width:0}
+.billing-picker-column .picker-panel{position:sticky;top:8.25rem;display:flex;flex-direction:column;max-height:calc(100vh - 9.25rem);min-height:30rem;overflow:hidden}
+.billing-picker-column .picker-panel > .divide-y{min-height:0;flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain}
+.billing-main-column{display:grid;min-width:0;gap:1rem}
+.billing-main-column > .panel{min-width:0}
+.billing-details-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.85rem 1rem}
+.billing-lower-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(19rem,.85fr);align-items:start;gap:1rem}
+.billing-summary-panel{position:sticky;top:8.25rem}
+.billing-workspace .form-section-head{gap:1rem}
+.billing-workspace .panel-subtitle{line-height:1.35}
+@media(max-width:1279px){.billing-layout{grid-template-columns:minmax(15rem,.72fr) minmax(0,1.5fr)}.billing-picker-column .picker-panel{top:7.5rem;max-height:calc(100vh - 8.5rem)}}
+@media(max-width:1023px){.billing-layout{grid-template-columns:minmax(0,1fr)}.billing-picker-column .picker-panel{position:static;max-height:none;min-height:0}.billing-picker-column .picker-panel > .divide-y{max-height:24rem;min-height:12rem}.billing-lower-grid{grid-template-columns:minmax(0,1fr) minmax(17rem,.85fr)}.billing-summary-panel{position:static}}
+@media(max-width:767px){.billing-layout{gap:.75rem}.billing-workspace .panel{padding:.85rem}.billing-details-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}.billing-lower-grid{grid-template-columns:minmax(0,1fr)}.billing-picker-column .picker-panel > .divide-y{max-height:20rem}.billing-workspace .sticky.top-14{top:3.5rem;padding:.65rem .75rem}}
+@media(max-width:479px){.billing-details-grid{grid-template-columns:minmax(0,1fr)}.billing-workspace .sticky.top-14{align-items:stretch}.billing-workspace .sticky.top-14>div{width:100%;justify-content:space-between}.billing-workspace .sticky.top-14 .btn-primary{flex:1;justify-content:center}}
+
 .pad-preview{position:relative;background:#F7DDE0;border:1.5px solid #141414;color:#141414;padding:12px 12px 18px;font-family:"Noto Sans Devanagari",Arial,sans-serif;font-size:10px;box-shadow:0 2px 10px rgba(0,0,0,.1)}
 .pv-head{display:flex;gap:8px}.pv-left{flex:0 0 auto;max-width:32%}.pv-left img{max-width:52px;max-height:52px;object-fit:contain}
 .pv-meta{margin-left:auto;width:62%;min-width:250px}
@@ -33,9 +51,9 @@
     <i class="ph ph-info" style="color:var(--color-primary)" aria-hidden="true"></i>
     <span x-text="toast_message"></span>
   </div>{% endif %}
-  {% if prefill_invoice_number %}<div role="status" class="mb-4 flex items-start gap-2 rounded-xl border border-[color:var(--color-primary)]/25 bg-[rgba(125,155,122,0.14)] p-3 text-xs font-semibold text-[color:var(--color-primary)]"><i class="ph ph-receipt mt-0.5" aria-hidden="true"></i><span>This room's stay is already billed as <strong>{{ prefill_invoice_number }}</strong> — the checkout button in Rooms settles that receipt's total. Dishes and charges added here are already included in the folio.</span></div>{% endif %}
+  {% if prefill_invoice_number %}<div role="status" class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[color:var(--color-primary)]/25 bg-[rgba(125,155,122,0.14)] p-3 text-xs font-semibold text-[color:var(--color-primary)]"><span class="flex items-start gap-2"><i class="ph ph-receipt mt-0.5" aria-hidden="true"></i><span>This room's stay is already billed as receipt <strong>{{ prefill_invoice_number }}</strong>. If multiple rooms share this receipt, their checkout payments update the same balance.</span></span><a href="/invoices?q={{ prefill_invoice_number|urlencode }}" class="shrink-0 underline underline-offset-2">View shared receipt</a></div>{% endif %}
   <form id="invoice-form" method="post" action="/billing/create" @submit="syncItems($event)">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="line_items" :value="JSON.stringify(items)"><input type="hidden" name="kots_data_json" :value="kotsDataJSON()"><input type="hidden" name="action" x-model="action"><input type="hidden" name="invoice_id" x-model="invoiceId">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="submission_key" value="{{ submission_key }}"><input type="hidden" name="line_items" :value="JSON.stringify(items)"><input type="hidden" name="kots_data_json" :value="kotsDataJSON()"><input type="hidden" name="action" x-model="action"><input type="hidden" name="invoice_id" x-model="invoiceId">
     <div class="sticky top-14 z-20 mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white/95 px-4 py-3 shadow-sm backdrop-blur">
     <div class="flex items-center gap-1">
       <button type="button" @click="submitAction('draft', $event)" class="btn-secondary"><span class="nav-icon" style="width:.9rem;height:.9rem;font-size:.9rem;color:inherit;"><i class="ph ph-floppy-disk"></i></span>Save as draft</button>
@@ -50,10 +68,9 @@
       <button type="button" @click="submitAction('print', $event)" class="btn-primary !px-5 !py-3"><span class="nav-icon" style="width:.95rem;height:.95rem;font-size:.95rem;color:inherit;"><i class="ph ph-printer"></i></span>Save &amp; Print Receipt</button>
     </div>
   </div>
-    <div class="grid items-start gap-4 xl:grid-cols-[34%_minmax(400px,1fr)]">
-      <div class="relative w-full min-w-0 self-stretch">
-
-      <section class="panel picker-panel xl:absolute xl:inset-0 xl:flex xl:flex-col">
+    <div class="billing-layout">
+      <div class="billing-picker-column w-full">
+      <section class="panel picker-panel">
         <div class="form-section-head">
           <div class="flex items-center gap-3"><span class="room-icon-chip" style="width:2.5rem;height:2.5rem;font-size:1.2rem;background:rgba(125,155,122,.18);color:#2E5C3A;"><i class="ph ph-squares-four"></i></span><div><h2 class="panel-title"><i class="ph ph-notebook" style="font-size:1.05rem;margin-right:.45rem;vertical-align:-.18em;color:#8A6A14;"></i>1 · Select items</h2><p class="panel-subtitle">Rooms, restaurant, services</p></div></div>
           <span class="rounded-full bg-slate-100 px-2 py-1 text-[11px] font-bold text-slate-600" x-text="items.length"></span>
@@ -90,7 +107,7 @@
       </section>
       </div>
 
-      <div class="min-w-0 space-y-4">
+      <div class="billing-main-column">
         <section class="panel" x-data="{open:true}">
           <button type="button" class="form-section-head w-full cursor-pointer text-left" @click="open=!open">
             <span class="flex items-center gap-3"><span class="room-icon-chip" style="width:2.5rem;height:2.5rem;font-size:1.2rem;background:rgba(27,58,42,.12);color:#1B3A2A;"><i class="ph ph-user-circle"></i></span><span><span class="panel-title">Guest information</span><p class="panel-subtitle" x-text="guestName || 'Enter guest details'">Enter guest details</p></span></span>
@@ -107,11 +124,12 @@
           </div>
         </section>
 
-        <section class="panel">
-          <div class="form-section-head">
-            <div class="flex items-center gap-3"><span class="room-icon-chip" style="width:2.5rem;height:2.5rem;font-size:1.2rem;background:rgba(212,192,138,.32);color:#8A6A14;"><i class="ph ph-notepad"></i></span><div><h2 class="panel-title"><i class="ph ph-notepad" style="font-size:1.05rem;margin-right:.45rem;vertical-align:-.18em;color:#8A6A14;"></i>Receipt details</h2><p class="panel-subtitle">Stay dates, format, and payment terms</p></div></div>
-          </div>
-          <div class="grid gap-x-4 gap-y-5 sm:grid-cols-3">
+        <section class="panel" x-data="{open:true}">
+          <button type="button" class="form-section-head w-full cursor-pointer text-left" @click="open=!open" :aria-expanded="open">
+            <span class="flex items-center gap-3"><span class="room-icon-chip" style="width:2.5rem;height:2.5rem;font-size:1.2rem;background:rgba(212,192,138,.32);color:#8A6A14;"><i class="ph ph-notepad"></i></span><span><span class="panel-title">Receipt details</span><p class="panel-subtitle">Stay dates, format, and payment terms</p></span></span>
+            <span class="grid h-8 w-8 place-items-center rounded-full text-slate-400 transition-transform duration-200" :class="open ? '' : '-rotate-90'" aria-hidden="true"><i class="ph ph-caret-down" style="font-size:1.05rem;"></i></span>
+          </button>
+          <div x-show="open" x-cloak class="billing-details-grid mt-4">
             <label><span class="field-label"><i class="ph ph-file-text"></i>Receipt type</span><select name="invoice_type" x-model="invoiceType" class="form-input"><option>Tax Invoice</option><option>Bill of Supply</option><option>Proforma</option></select></label>
             <label><span class="field-label"><i class="ph ph-calendar-blank"></i>Receipt date</span><input name="invoice_date" type="date" value="{{ today }}" x-model="invoiceDate" class="form-input"></label>
             <label><span class="field-label"><i class="ph ph-translate"></i>Language</span><select name="language" x-model="language" class="form-input"><option>English</option><option>Nepali</option></select></label>
@@ -135,7 +153,7 @@
 
         <section class="panel"><label class="block"><span class="field-label"><i class="ph ph-chat-circle-text"></i>Notes (visible on receipt)</span><textarea name="notes" x-model="notes" rows="2" maxlength="2000" class="form-input resize-y" placeholder="Thank you for staying with us."></textarea></label></section>
 
-        <div class="mt-4 grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(320px,380px)]">
+        <div class="billing-lower-grid mt-2">
     <!-- KOT Section -->
     <section class="panel" x-init="loadSavedKots">
       <input type="hidden" x-ref="kotCsrf" value="{{ csrf_token }}">
@@ -181,7 +199,7 @@
         </div>
       </div></template>
     </section>
-        <section class="panel">
+        <section class="panel billing-summary-panel">
           <div class="mb-2 flex items-center gap-3"><span class="room-icon-chip" style="width:2.5rem;height:2.5rem;font-size:1.2rem;background:rgba(190,34,26,.10);color:#C22D24;"><i class="ph ph-calculator"></i></span><h2 class="panel-title"><i class="ph ph-calculator" style="font-size:1.05rem;margin-right:.45rem;vertical-align:-.18em;color:#8A6A14;"></i>Payment summary</h2></div>
           <div class="space-y-2.5">
             <div class="flex justify-between text-sm text-slate-600"><span>Subtotal</span><span x-text="'NPR '+fmt(subtotal)"></span></div>
@@ -334,7 +352,8 @@ kotPages:(function(){const pages=(draftKots||[]).map(k=>({tableNo:k.table_number
       }
     },
     amountWords(){let n=Math.round(this.grandTotal);if(!n)return 'Zero Rupees Only';const ones=['','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten','Eleven','Twelve','Thirteen','Fourteen','Fifteen','Sixteen','Seventeen','Eighteen','Nineteen'];const tens=['','','Twenty','Thirty','Forty','Fifty','Sixty','Seventy','Eighty','Ninety'];const under=x=>x<20?ones[x]:tens[Math.floor(x/10)]+(x%10?' '+ones[x%10]:'');let words='';if(n>=10000000){words+=under(Math.floor(n/10000000))+' Crore ';n%=10000000}if(n>=100000){words+=under(Math.floor(n/100000))+' Lakh ';n%=100000}if(n>=1000){words+=under(Math.floor(n/1000))+' Thousand ';n%=1000}if(n>=100){words+=ones[Math.floor(n/100)]+' Hundred ';n%=100}if(n)words+=under(n)+' ';return words.trim()+' Rupees Only'},
-    syncItems(evt){if(!this.items.length){evt.preventDefault();window.showToast&&window.showToast('Add at least one item before saving.','warning')}else if((Number(this.amountPaid)||0)>this.grandTotal){evt.preventDefault();window.showToast&&window.showToast('Amount received cannot exceed the receipt total.','warning')}},submitAction(value,event){this.action=value;var button=event&&event.currentTarget;this.$nextTick(function(){var form=document.getElementById('invoice-form');if(button){button.classList.add('is-busy');button.setAttribute('aria-busy','true');}if(form.requestSubmit){form.requestSubmit()}else{form.submit()}})}
+    submitting:false,submitAllowed:false,
+    syncItems(evt){if(!this.submitAllowed){evt.preventDefault();return;}this.submitAllowed=false;if(!this.items.length){this.submitting=false;evt.preventDefault();window.showToast&&window.showToast('Add at least one item before saving.','warning')}else if((Number(this.amountPaid)||0)>this.grandTotal){this.submitting=false;evt.preventDefault();window.showToast&&window.showToast('Amount received cannot exceed the receipt total.','warning')}},submitAction(value,event){if(this.submitting)return;this.submitting=true;this.submitAllowed=true;this.action=value;var button=event&&event.currentTarget;this.$nextTick(function(){var form=document.getElementById('invoice-form');if(button){button.classList.add('is-busy');button.setAttribute('aria-busy','true');}if(form.requestSubmit){form.requestSubmit()}else{form.submit()}})}
   }
 }
 </script>

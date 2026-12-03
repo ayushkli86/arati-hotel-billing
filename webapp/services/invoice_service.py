@@ -183,7 +183,11 @@ def recalc_invoice_totals(db: Session, invoice: Invoice, settings: dict | None =
     disc = float(invoice.discount_amount or 0)
     paid = float(invoice.paid_amount or 0)
 
-    totals = compute_totals(lines, discount=disc, vat_rate=vat_rate, service_charge_rate=sc_rate, paid=paid)
+    totals = compute_totals(
+        lines, discount=disc, vat_rate=vat_rate,
+        service_charge_rate=sc_rate, paid=paid,
+        bill_type=invoice.bill_type or "tax",
+    )
 
     invoice.subtotal = money(totals.subtotal)
     invoice.item_discount = money(totals.item_discount)

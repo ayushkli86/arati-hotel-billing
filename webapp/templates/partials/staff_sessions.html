@@ -24,7 +24,7 @@
     {%- set rows = sessions_by_user.get(user.id, []) %}
     {%- set active_count = rows|selectattr('active')|list|length %}
     {%- set revoked_count = rows|rejectattr('active')|list|length %}
-    <div class="{: 'opacity-60' if not user.active else ''">
+    <div class="{{ 'opacity-60' if not user.active else '' }}">
       <div class="flex items-center gap-3 rounded-lg border border-slate-100 bg-slate-50 px-4 py-3">
         <div class="min-w-0 flex-1">
           <p class="font-semibold text-slate-800">{{ user.full_name or user.username }}</p>

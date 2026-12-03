@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% set active_page = 'rooms' %}
+{% block title %}Multi-room booking{% endblock %}
+{% block header_title %}Multi-room booking{% endblock %}
+{% block content %}
+<div class="mx-auto max-w-5xl space-y-5">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">FRONT DESK / SHARED BOOKING</p>
+      <h1 class="page-title"><i class="ph ph-users-three"></i>Book multiple rooms</h1>
+      <p class="page-subtitle">One guest, one booking reference, multiple rooms. You can issue one combined bill after checking in the rooms.</p>
+    </div>
+    <a href="/reservations" class="btn-secondary"><i class="ph ph-arrow-left"></i>Back to reservations</a>
+  </div>
+
+  <form method="post" action="/reservations/group" class="space-y-5" x-data="{selected:[], guestChanged(){const option=this.$refs.guest.selectedOptions[0];if(!option||!option.value)return;this.$refs.name.value=option.dataset.name||'';this.$refs.phone.value=option.dataset.phone||'';this.$refs.email.value=option.dataset.email||'';this.$refs.address.value=option.dataset.address||''}, toggleAll(checked){this.selected=checked?{{ rooms|map(attribute='id')|list|tojson }}:[]}}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="group_submission_key" value="{{ group_submission_key }}">
+
+    <section class="panel space-y-4">
+      <div class="panel-heading">
+        <div><h2 class="panel-title">1. Guest details</h2><p class="panel-subtitle">All selected rooms will be reserved under this guest.</p></div>
+      </div>
+      <label class="block"><span class="field-label">Existing guest</span>
+        <select name="guest_id" x-ref="guest" class="form-input" @change="guestChanged()">
+          <option value="">New guest</option>
+          {% for guest in guests %}<option value="{{ guest.id }}" data-name="{{ guest.name|e }}" data-phone="{{ (guest.phone or '')|e }}" data-email="{{ guest.email|e }}" data-address="{{ guest.address|e }}">{{ guest.name }}{% if guest.phone %} · {{ guest.phone }}{% endif %}</option>{% endfor %}
+        </select>
+      </label>
+      <div class="grid gap-4 sm:grid-cols-2">
+        <label><span class="field-label">Guest name</span><input required name="guest_name" x-ref="name" maxlength="160" class="form-input" placeholder="Full name"></label>
+        <label><span class="field-label">Phone</span><input name="phone" x-ref="phone" maxlength="40" class="form-input" placeholder="98XXXXXXXX"></label>
+        <label><span class="field-label">Email</span><input name="email" x-ref="email" type="email" maxlength="180" class="form-input" placeholder="guest@example.com"></label>
+        <label><span class="field-label">Address</span><input name="address" x-ref="address" maxlength="240" class="form-input" placeholder="Guest address"></label>
+      </div>
+    </section>
+
+    <section class="panel space-y-4">
+      <div class="panel-heading">
+        <div><h2 class="panel-title">2. Select rooms</h2><p class="panel-subtitle">Choose every room included in this booking. Each room keeps its own nightly rate and stay record.</p></div>
+        <span class="rounded-full bg-slate-100 px-3 py-1 text-xs font-bold text-slate-700" x-text="selected.length+' selected'"></span>
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+        <label class="flex items-center gap-2 text-sm font-semibold"><input type="checkbox" @change="toggleAll($event.target.checked)">Select all listed rooms</label>
+        <span class="text-xs text-slate-500">Unavailable or overlapping rooms will be rejected before saving.</span>
+      </div>
+      <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {% for room in rooms %}
+        <label class="flex cursor-pointer items-center gap-3 rounded-xl border border-slate-200 p-3 transition hover:border-[color:var(--color-primary)] has-[:checked]:border-[color:var(--color-primary)] has-[:checked]:bg-[rgba(125,155,122,.08)]">
+          <input type="checkbox" name="room_ids" value="{{ room.id }}" x-model.number="selected" class="h-4 w-4">
+          <span class="min-w-0 flex-1"><span class="block font-bold text-slate-800">Room {{ room.number }}</span><span class="block text-xs text-slate-500">{{ room.type }} · Floor {{ room.floor }}</span><span class="block text-xs font-semibold text-slate-600">{{ money(room.nightly_rate) }} / night</span></span>
+          <span class="text-[10px] font-semibold uppercase text-slate-500">{{ room.status|replace('_',' ') }}</span>
+        </label>
+        {% else %}<p class="col-span-full py-6 text-center text-sm text-slate-500">No active rooms found.</p>{% endfor %}
+      </div>
+    </section>
+
+    <section class="panel space-y-4">
+      <div class="panel-heading"><div><h2 class="panel-title">3. Booking dates and deposit</h2><p class="panel-subtitle">The same dates apply to all selected rooms.</p></div></div>
+      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <label><span class="field-label">Expected check-in</span><input required type="datetime-local" name="check_in" value="{{ checkin_local }}" class="form-input"></label>
+        <label><span class="field-label">Expected check-out</span><input required type="datetime-local" name="check_out" value="{{ checkout_local }}" class="form-input"></label>
+        <label><span class="field-label">Deposit per room (NPR)</span><input type="number" name="deposit_per_room" min="0" max="9999999999.99" step=".01" value="0" class="form-input"></label>
+      </div>
+      <label class="block"><span class="field-label">Shared booking notes</span><textarea name="notes" maxlength="1000" rows="2" class="form-input" placeholder="Optional notes for all rooms"></textarea></label>
+    </section>
+
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <p class="max-w-2xl text-xs leading-relaxed text-slate-500">After saving, check in each room for the same guest. Then open Billing, add all those occupied rooms, and issue one receipt. The balance and payments will be shared across that receipt.</p>
+      <div class="flex gap-2"><a href="/reservations" class="btn-secondary">Cancel</a><button type="submit" class="btn-primary" :disabled="selected.length===0"><i class="ph ph-check-circle"></i>Reserve selected rooms</button></div>
+    </div>
+  </form>
+</div>
+{% endblock %}

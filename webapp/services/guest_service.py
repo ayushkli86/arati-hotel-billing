@@ -43,9 +43,12 @@ def get_or_create_guest(
         raise ValueError("Guest name is required to create/find a guest.")
 
     if norm_phone:
+        normalized_db_phone = func.replace(
+            func.replace(func.replace(Guest.phone, " ", ""), "-", ""), "+", ""
+        )
         existing = db.execute(
             select(Guest)
-            .where(func.replace(func.replace(Guest.phone, " ", ""), "-", "") == norm_phone)
+            .where(normalized_db_phone == norm_phone)
             .where(Guest.active == True)
             .order_by(Guest.id.asc())
         ).scalars().first()

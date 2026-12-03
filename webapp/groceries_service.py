@@ -144,6 +144,7 @@ def save_simple_rows(
             row = db.get(model, row_id)
             if row is None:
                 raise ValueError(f"Row #{row_id} no longer exists.")
+            _ensure_open(db, row.business_date, allow_closed=allow_closed)
             before = {
                 "business_date": row.business_date,
                 "description": row.description,
@@ -200,6 +201,7 @@ def save_bank_rows(
             row = db.get(BankActivity, row_id)
             if row is None:
                 raise ValueError(f"Bank row #{row_id} no longer exists.")
+            _ensure_open(db, row.business_date, allow_closed=allow_closed)
             before = {
                 "business_date": row.business_date,
                 "description": row.description,

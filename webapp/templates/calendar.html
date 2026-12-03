@@ -44,12 +44,13 @@
                 <span class="calendar-day-number">{{ cell.date.day }}</span>
                 {% if cell.rooms>0 %}<span class="calendar-room-badge" title="Rooms booked or packed on this day">{{ cell.rooms }} room{{ 's' if cell.rooms != 1 else '' }}</span>{% endif %}
               </span>
-              {% set _has = cell.invoices>0 or cell.payment_count>0 or (cell.checkins+cell.checkouts)>0 or (cell.bookings+cell.orders+cell.guests)>0 or cell.rooms>0 %}
+              {% set _has = cell.invoices>0 or cell.payment_count>0 or cell.expenses>0 or (cell.checkins+cell.checkouts)>0 or (cell.bookings+cell.orders+cell.guests)>0 or cell.rooms>0 %}
               {% if _has %}<span class="calendar-has-indicator"></span>{% endif %}
             </div>
             <div class="calendar-day-metrics">
               {% if cell.invoices>0 %}<div class="calendar-metric"><span class="metric-dot metric-dot-gold"></span><span>Rcpt {{ cell.invoices }} - {{ money(cell.sales) }}</span></div>{% endif %}
               {% if cell.payment_count>0 %}<div class="calendar-metric"><span class="metric-dot metric-dot-green"></span><span>Pay {{ cell.payment_count }} - {{ money(cell.payments) }}</span></div>{% endif %}
+              {% if cell.expenses>0 %}<div class="calendar-metric"><span class="metric-dot metric-dot-dark"></span><span>Expenses - {{ money(cell.expenses) }}{% if cell.grocery>0 %} (Grocery {{ money(cell.grocery) }}){% endif %}</span></div>{% endif %}
               {% if cell.checkins>0 or cell.checkouts>0 %}<div class="calendar-metric"><span class="metric-dot metric-dot-dark"></span><span>{{ cell.checkins }} in - {{ cell.checkouts }} out</span></div>{% endif %}
               {% if cell.bookings>0 or cell.orders>0 or cell.guests>0 %}<div class="calendar-metric"><span class="metric-dot metric-dot-amber"></span><span>{{ cell.bookings }} bk - {{ cell.orders }} ord - {{ cell.guests }} g</span></div>{% endif %}
             </div>
@@ -64,17 +65,19 @@
     <div class="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-slate-100 px-5 py-3 text-[11px] font-semibold text-slate-500">
       <span class="legend-dot-label"><span class="metric-dot metric-dot-gold"></span>Receipts billed</span>
       <span class="legend-dot-label"><span class="metric-dot metric-dot-green"></span>Payments received</span>
+      <span class="legend-dot-label"><span class="metric-dot metric-dot-dark"></span>Expenses (including groceries and salaries)</span>
       <span class="legend-dot-label"><span class="metric-dot metric-dot-dark"></span>Arrivals / departures</span>
       <span class="legend-dot-label"><span class="metric-dot metric-dot-amber"></span>Bookings - orders - new customers</span>
       <span class="legend-dot-label"><span class="metric-dot" style="background:#7D9B7A;"></span>Rooms booked or packed that day</span>
     </div>
   </section>
 
-  <section class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+  <section class="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
     <article class="metric-card-hero cursor-pointer" ondblclick="document.getElementById('modal-invoices').showModal()"><p class="section-label">Sales on {{ selected_iso }}</p><p class="mt-2 text-2xl font-extrabold text-slate-900">{{ money(day_sales) }}</p><p class="mt-1 text-xs text-slate-500">{{ day_invoices|length }} receipt(s)</p></article>
     <article class="metric-card cursor-pointer" ondblclick="document.getElementById('modal-payments').showModal()"><p class="section-label">Collected on {{ selected_iso }}</p><p class="mt-2 text-xl font-extrabold text-[color:var(--color-primary)]">{{ money(day_collected) }}</p><p class="mt-1 text-xs text-slate-500">{{ day_payments|length }} payment(s)</p></article>
     <article class="metric-card cursor-pointer" ondblclick="document.getElementById('modal-arrivals').showModal()"><p class="section-label">Arrivals - Departures</p><p class="mt-2 text-xl font-extrabold soft-amber-text">{{ day_checkins|length }} in - {{ day_checkouts|length }} out</p><p class="mt-1 text-xs text-slate-500">{{ day_charges_count }} extra charge(s)</p></article>
     <article class="metric-card cursor-pointer" ondblclick="document.getElementById('modal-bookings').showModal()"><p class="section-label">Bookings - Orders - Customers</p><p class="mt-2 text-xl font-extrabold text-slate-900">{{ day_reservations|length }} - {{ day_orders|length }} - {{ day_guests|length }}</p></article>
+    <article class="metric-card"><p class="section-label">Total expenses</p><p class="mt-2 text-xl font-extrabold text-rose-700">{{ money(day_expense_total) }}</p><p class="mt-1 text-xs text-slate-500">Groceries {{ money(day_grocery_total) }} · Salary {{ money(day_salary_total) }}</p></article>
   </section>
 
   <section class="grid gap-4 xl:grid-cols-2">
@@ -99,16 +102,34 @@
       </table></div>
     </article>
   </section>
+
+  <section class="panel !p-0">
+    <div class="flex items-center justify-between border-b border-slate-100 p-5">
+      <div><h2 class="panel-title">Daily expenses</h2><p class="panel-subtitle">Groceries, salaries and other recorded expenses</p></div>
+      <strong class="text-lg tabular-nums">{{ money(day_expense_total) }}</strong>
+    </div>
+    <div class="table-scroll">
+      <table class="data-table soft-table min-w-full">
+        <thead><tr><th>Type</th><th>Description</th><th>Remarks / Category</th><th class="text-right">Amount</th></tr></thead>
+        <tbody>
+          {% for row in day_groceries %}<tr><td>Grocery</td><td>{{ row.description }}</td><td>{{ row.remarks or '—' }}</td><td class="text-right tabular-nums">{{ money(row.amount) }}</td></tr>{% endfor %}
+          {% for row in day_salaries %}<tr><td>Salary</td><td>{{ row.description }}</td><td>{{ row.remarks or '—' }}</td><td class="text-right tabular-nums">{{ money(row.amount) }}</td></tr>{% endfor %}
+          {% for row in day_expenses %}<tr><td>Expense</td><td>{{ row.description }}</td><td>{{ row.category.name if row.category else 'Other' }}</td><td class="text-right tabular-nums">{{ money(row.amount) }}</td></tr>{% endfor %}
+          {% if not day_groceries and not day_salaries and not day_expenses %}<tr><td colspan="4" class="py-8 text-center text-sm text-slate-500">No expenses recorded on this date.</td></tr>{% endif %}
+        </tbody>
+      </table>
+    </div>
+  </section>
 </div>
 
 <dialog id="modal-invoices" class="modal">
   <div class="modal-panel max-w-4xl">
     <div class="flex items-center justify-between border-b border-slate-100 p-4"><h3 class="text-lg font-bold">Receipts billed on {{ selected_iso }}</h3><button onclick="document.getElementById('modal-invoices').close()" class="btn-ghost">Close</button></div>
     <div class="p-4 overflow-auto max-h-[70vh]">
-      <table class="data-table w-full"><thead><tr><th>Receipt</th><th>Guest</th><th>Room</th><th>Method</th><th class="text-right">Total</th><th class="text-right">Paid</th><th class="text-right">Balance</th></tr></thead><tbody>
+      <div class="table-scroll"><table class="data-table w-full min-w-[680px]"><thead><tr><th>Receipt</th><th>Guest</th><th>Room</th><th>Method</th><th class="text-right">Total</th><th class="text-right">Paid</th><th class="text-right">Balance</th></tr></thead><tbody>
       {% for inv in day_invoices %}<tr><td>{{ inv.invoice_number }}</td><td>{{ inv.guest_name }}</td><td>{{ inv.room_number or '-' }}</td><td>{{ inv.payment_method }}</td><td class="text-right">{{ money(inv.total) }}</td><td class="text-right">{{ money(inv.amount_paid) }}</td><td class="text-right">{{ money(inv.balance) }}</td></tr>
       {% else %}<tr><td colspan="7" class="text-center py-6">No receipts</td></tr>{% endfor %}
-      </tbody></table>
+      </tbody></table></div>
     </div>
   </div>
 </dialog>
@@ -117,10 +138,10 @@
   <div class="modal-panel max-w-3xl">
     <div class="flex items-center justify-between border-b border-slate-100 p-4"><h3 class="text-lg font-bold">Payments received on {{ selected_iso }}</h3><button onclick="document.getElementById('modal-payments').close()" class="btn-ghost">Close</button></div>
     <div class="p-4 overflow-auto max-h-[70vh]">
-      <table class="data-table w-full"><thead><tr><th>Payment no.</th><th>Receipt</th><th>Method</th><th>Type</th><th class="text-right">Amount</th><th>Date</th></tr></thead><tbody>
+      <div class="table-scroll"><table class="data-table w-full min-w-[620px]"><thead><tr><th>Payment no.</th><th>Receipt</th><th>Method</th><th>Type</th><th class="text-right">Amount</th><th>Date</th></tr></thead><tbody>
       {% for p in day_payments %}<tr><td>{{ p.receipt_number }}</td><td>{{ p.invoice_id }}</td><td>{{ p.method }}</td><td>{{ p.payment_type }}</td><td class="text-right">{{ money(p.amount) }}</td><td>{{ p.paid_at }}</td></tr>
       {% else %}<tr><td colspan="6" class="text-center py-6">No payments</td></tr>{% endfor %}
-      </tbody></table>
+      </tbody></table></div>
     </div>
   </div>
 </dialog>
@@ -131,17 +152,17 @@
     <div class="p-4 grid gap-4 md:grid-cols-2">
       <div>
         <h4 class="font-semibold mb-2">Arrivals ({{ day_checkins|length }})</h4>
-        <table class="data-table w-full"><thead><tr><th>Guest</th><th>Room</th><th>Check In</th></tr></thead><tbody>
+        <div class="table-scroll"><table class="data-table w-full min-w-[420px]"><thead><tr><th>Guest</th><th>Room</th><th>Check In</th></tr></thead><tbody>
         {% for s in day_checkins %}<tr><td>{{ s.guest.full_name if s.guest else s.guest_id }}</td><td>{{ s.room.room_number if s.room else s.room_id }}</td><td>{{ s.check_in }}</td></tr>
         {% else %}<tr><td colspan="3" class="text-center py-4">None</td></tr>{% endfor %}
-        </tbody></table>
+        </tbody></table></div>
       </div>
-      <div>
+      <div class="min-w-0">
         <h4 class="font-semibold mb-2">Departures ({{ day_checkouts|length }})</h4>
-        <table class="data-table w-full"><thead><tr><th>Guest</th><th>Room</th><th>Check Out</th></tr></thead><tbody>
+        <div class="table-scroll"><table class="data-table w-full min-w-[420px]"><thead><tr><th>Guest</th><th>Room</th><th>Check Out</th></tr></thead><tbody>
         {% for s in day_checkouts %}<tr><td>{{ s.guest.full_name if s.guest else s.guest_id }}</td><td>{{ s.room.room_number if s.room else s.room_id }}</td><td>{{ s.check_out }}</td></tr>
         {% else %}<tr><td colspan="3" class="text-center py-4">None</td></tr>{% endfor %}
-        </tbody></table>
+        </tbody></table></div>
       </div>
     </div>
   </div>
@@ -153,24 +174,24 @@
     <div class="p-4 grid gap-4">
       <div>
         <h4 class="font-semibold mb-2">Reservations ({{ day_reservations|length }})</h4>
-        <table class="data-table w-full"><thead><tr><th>Guest</th><th>Room</th><th>Check In</th><th>Check Out</th><th>Status</th></tr></thead><tbody>
+        <div class="table-scroll"><table class="data-table w-full min-w-[620px]"><thead><tr><th>Guest</th><th>Room</th><th>Check In</th><th>Check Out</th><th>Status</th></tr></thead><tbody>
         {% for r in day_reservations %}<tr><td>{{ r.guest.full_name if r.guest else r.guest_id }}</td><td>{{ r.room.room_number if r.room else r.room_id }}</td><td>{{ r.check_in }}</td><td>{{ r.check_out }}</td><td>{{ r.status }}</td></tr>
         {% else %}<tr><td colspan="5" class="text-center py-4">None</td></tr>{% endfor %}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div>
         <h4 class="font-semibold mb-2">Orders ({{ day_orders|length }})</h4>
-        <table class="data-table w-full"><thead><tr><th>Order</th><th>Table/Room</th><th>Status</th><th class="text-right">Total</th></tr></thead><tbody>
+        <div class="table-scroll"><table class="data-table w-full min-w-[520px]"><thead><tr><th>Order</th><th>Table/Room</th><th>Status</th><th class="text-right">Total</th></tr></thead><tbody>
         {% for o in day_orders %}<tr><td>{{ o.order_number }}</td><td>{{ o.table_number or o.room_number or '-' }}</td><td>{{ o.status }}</td><td class="text-right">{{ money(o.total) }}</td></tr>
         {% else %}<tr><td colspan="4" class="text-center py-4">None</td></tr>{% endfor %}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div>
         <h4 class="font-semibold mb-2">New Customers ({{ day_guests|length }})</h4>
-        <table class="data-table w-full"><thead><tr><th>Name</th><th>Phone</th><th>Email</th></tr></thead><tbody>
+        <div class="table-scroll"><table class="data-table w-full min-w-[480px]"><thead><tr><th>Name</th><th>Phone</th><th>Email</th></tr></thead><tbody>
         {% for g in day_guests %}<tr><td>{{ g.full_name }}</td><td>{{ g.phone or '-' }}</td><td>{{ g.email or '-' }}</td></tr>
         {% else %}<tr><td colspan="3" class="text-center py-4">None</td></tr>{% endfor %}
-        </tbody></table>
+        </tbody></table></div>
       </div>
     </div>
   </div>

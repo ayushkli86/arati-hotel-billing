@@ -82,7 +82,7 @@ def build_workbook(report: dict, *, monthly: dict | None = None) -> Workbook:
 
     category = workbook.create_sheet("Income Details")
     category_rows = [
-        [name, income["by_category"].get(name, 0.0), "Invoice lines", summary["business_date"]]
+        [name, income["by_category"].get(name, 0.0), "Posted payments net of refunds; allocated by invoice line", summary["business_date"]]
         for name in INCOME_CATEGORIES
         if name != "Final / Grand Total"
     ]

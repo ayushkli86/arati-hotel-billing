@@ -32,7 +32,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
-from sqlalchemy import func, inspect, or_, select, text, update
+from sqlalchemy import and_, func, inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -57,7 +57,7 @@ from .models import (
     Kot, MenuItem, Order, Payment, Refund, Reservation, Room, RoomCharge, Stay,
     User, UserSession,
 )
-from .services import guest_service, invoice_service, payment_service, room_service, stay_service
+from .services import guest_service, invoice_service
 from .services.reservation_service import (
     lock_reservation, lock_room, transition_reservation, transition_stay,
 )
@@ -120,6 +120,16 @@ def _is_demo_invoice(invoice: Invoice | None) -> bool:
     if _TEST_INVOICE_PREFIX.match((invoice.invoice_number or "").strip()):
         return True
     return _is_demo_guest(invoice.guest) or _is_demo_room(invoice.room)
+
+
+def _form_text(form, key: str, default: str = "") -> str:
+    """Read a text field without accidentally treating an uploaded file as text."""
+    value = form.get(key, default)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise HTTPException(422, f"Invalid value for {key.replace('_', ' ')}.")
+    return value
 
 
 def _receipt_money(value: object) -> str:
@@ -283,7 +293,7 @@ async def lifespan(_app: FastAPI):
     if os.getenv("ARATI_WEB_ACCOUNTING_CLOSE_ENABLED", "1").strip().lower() not in {
         "0", "false", "no", "off",
     }:
-        accounting_scheduler = AccountingCloseScheduler()
+        accounting_scheduler = AccountingCloseScheduler(_auto_extend_overdue_stays)
         accounting_scheduler.start()
     try:
         yield
@@ -331,6 +341,7 @@ def upgrade_database(bind=engine) -> None:
             "created_at": "DATETIME",
             "user_id": "INTEGER REFERENCES users(id)",
             "idempotency_key": "VARCHAR(80)",
+            "booking_group_id": "VARCHAR(80)",
             "deposit_status": "VARCHAR(30) NOT NULL DEFAULT 'unapplied'",
             "pre_checkin_room_status": "VARCHAR(30) NOT NULL DEFAULT 'available'",
             "pre_checkin_housekeeping_status": "VARCHAR(30) NOT NULL DEFAULT 'clean'",
@@ -345,6 +356,7 @@ def upgrade_database(bind=engine) -> None:
             "guest_address": "VARCHAR(240) NOT NULL DEFAULT ''",
             "guest_pan": "VARCHAR(80) NOT NULL DEFAULT ''",
             "expected_checkout": "DATETIME",
+            "checkout_key": "VARCHAR(100)",
             "nights": "INTEGER NOT NULL DEFAULT 1",
             "nightly_rate": "NUMERIC(12, 2) NOT NULL DEFAULT 0",
             "business_date": "VARCHAR(20) NOT NULL DEFAULT ''",
@@ -380,9 +392,11 @@ def upgrade_database(bind=engine) -> None:
             "bill_type": "VARCHAR(30) NOT NULL DEFAULT 'tax'",
             "copy_label": "VARCHAR(80) NOT NULL DEFAULT ''",
             "checkout_key": "VARCHAR(100)",
+            "submission_key": "VARCHAR(100)",
             "user_id": "INTEGER REFERENCES users(id)",
         },
         "invoice_items": {
+            "room_charge_id": "INTEGER REFERENCES room_charges(id)",
             "discount_amount": "NUMERIC(12, 2) NOT NULL DEFAULT 0",
             "vat_amount": "NUMERIC(12, 2) NOT NULL DEFAULT 0",
             "item_code": "VARCHAR(80) NOT NULL DEFAULT ''",
@@ -408,6 +422,10 @@ def upgrade_database(bind=engine) -> None:
         },
         "room_charges": {
             "kot_id": "INTEGER REFERENCES kots(id)",
+            "idempotency_key": "VARCHAR(100)",
+        },
+        "refunds": {
+            "idempotency_key": "VARCHAR(100)",
         },
         "payments": {
             "invoice_number": "VARCHAR(40) NOT NULL DEFAULT ''",
@@ -464,7 +482,8 @@ def upgrade_database(bind=engine) -> None:
     # adds the index for ALTER-added columns.
     with bind.begin() as connection:
         for _table, _column in (
-            ("reservations", "business_date"), ("stays", "business_date"),
+            ("reservations", "business_date"), ("reservations", "booking_group_id"),
+            ("stays", "business_date"),
             ("orders", "business_date"), ("invoices", "bill_date"),
             ("kots", "room_id"), ("kots", "room_number"), ("kots", "cut_by_id"),
             ("room_charges", "kot_id"),
@@ -477,9 +496,14 @@ def upgrade_database(bind=engine) -> None:
         for _table, _column in (
             ("reservations", "idempotency_key"),
             ("invoices", "checkout_key"),
+            ("invoices", "submission_key"),
+            ("stays", "checkout_key"),
             ("payments", "idempotency_key"),
+            ("refunds", "idempotency_key"),
             ("payments", "reversal_of_id"),
             ("kots", "idempotency_key"),
+            ("invoice_items", "room_charge_id"),
+            ("room_charges", "idempotency_key"),
         ):
             if _column in {info["name"] for info in inspect(connection).get_columns(_table)}:
                 connection.execute(text(
@@ -794,7 +818,7 @@ def check_csrf(request: Request, submitted: str | None) -> None:
 
 STAFF_ALLOWED_SECTIONS = (
     "/dashboard", "/orders", "/billing", "/invoices", "/payments", "/income-expenses", "/groceries",
-    "/menu", "/rooms", "/reservations", "/customers", "/kots", "/mobile", "/kitchen",
+    "/menu", "/rooms", "/reservations", "/customers", "/kots", "/mobile", "/kitchen", "/calendar",
     "/password/change",
 )
 
@@ -840,18 +864,212 @@ def business_window(day):
             end_local.astimezone(timezone.utc).replace(tzinfo=None))
 
 
+def _sync_stay_invoice_extension(
+    db: Session, stay: Stay, room: Room, invoice: Invoice,
+    start_checkout: datetime, end_checkout: datetime, *,
+    label: str, now_utc: datetime,
+) -> None:
+    """Append auditable room-night lines and keep the linked invoice balanced."""
+    due_day = _business_date(start_checkout)
+    end_day = _business_date(end_checkout)
+    rate = Decimal(str(stay.nightly_rate or room.nightly_rate or 0)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP,
+    )
+    while due_day < end_day:
+        description = f"{label} — Room {room.number} (night of {due_day.isoformat()})"
+        if not any(item.description == description for item in invoice.items):
+            db.add(InvoiceItem(
+                invoice_id=invoice.id, description=description,
+                quantity=Decimal("1.00"), unit_price=rate, rate=rate,
+                amount=rate, discount_amount=Decimal("0.00"),
+                vat_amount=Decimal("0.00"), category="room", unit="night",
+                taxable=True, business_date=due_day, added_at=now_utc,
+            ))
+        due_day += timedelta(days=1)
+    invoice.check_out = end_checkout
+    invoice.nights = stay.nights
+    invoice.updated_at = now_utc
+    invoice_service.recalc_invoice_totals(db, invoice)
+    if not invoice.is_draft:
+        if Decimal(str(invoice.balance or 0)) <= 0:
+            invoice.status = "paid"
+        elif Decimal(str(invoice.paid_amount or 0)) > 0:
+            invoice.status = "partial"
+        else:
+            invoice.status = "issued"
+
+
+def _invoice_linked_to_stay(db: Session, stay: Stay) -> Invoice | None:
+    """Resolve the shared folio by its stored invoice number, including multi-room stays."""
+    if stay.invoice_number:
+        return db.scalar(select(Invoice).where(
+            Invoice.invoice_number == stay.invoice_number, Invoice.status != "void",
+        ))
+    return db.scalar(select(Invoice).where(
+        Invoice.stay_id == stay.id, Invoice.status != "void",
+    ).order_by(Invoice.id.desc()).limit(1))
+
+
+def _sync_stay_charges_to_invoice(db: Session, stay: Stay, invoice: Invoice) -> int:
+    """Ensure every folio charge is represented once on its linked receipt.
+
+    Older receipts may already contain the charge as a plain line. Match those
+    rows first and attach a stable FK; only append genuinely missing charges.
+    """
+    if invoice.status == "void":
+        return 0
+    charges = db.scalars(
+        select(RoomCharge).where(RoomCharge.stay_id == stay.id).order_by(RoomCharge.id)
+    ).all()
+    if not charges:
+        return 0
+    db.refresh(invoice, attribute_names=["items"])
+    items = list(invoice.items)
+    claimed: set[int] = set()
+    added = 0
+    for charge in charges:
+        if charge.id is None:
+            continue
+        linked = db.scalar(
+            select(InvoiceItem.id).where(InvoiceItem.room_charge_id == charge.id)
+        )
+        if linked is not None:
+            continue
+        quantity = Decimal(str(charge.quantity or 0)).quantize(Decimal("0.01"))
+        rate = Decimal(str(charge.unit_price or 0)).quantize(Decimal("0.01"))
+        match = next((item for item in items if
+            item.id not in claimed and item.room_charge_id is None
+            and item.description == charge.description
+            and Decimal(str(item.quantity or 0)).quantize(Decimal("0.01")) == quantity
+            and Decimal(str(item.rate or item.unit_price or 0)).quantize(Decimal("0.01")) == rate
+            and (item.category or "").lower() == (charge.category or "").lower()
+        ), None)
+        if match is not None:
+            match.room_charge_id = charge.id
+            if charge.kot_id is not None:
+                match.kot_id = charge.kot_id
+            claimed.add(match.id)
+            continue
+        line = Line(
+            description=charge.description, qty=float(quantity),
+            unit_price=float(rate), taxable=True, category=charge.category or "service",
+        )
+        line_totals = compute_totals(
+            [line], service_charge_rate=0,
+            vat_rate=float(invoice.vat_rate or 0),
+            bill_type=invoice.bill_type or "tax",
+        )
+        db.add(InvoiceItem(
+            invoice_id=invoice.id, room_charge_id=charge.id, kot_id=charge.kot_id,
+            description=charge.description, quantity=quantity,
+            unit_price=rate, rate=rate,
+            amount=Decimal(str(line.total)) + Decimal(str(line_totals.vat)),
+            discount_amount=Decimal("0.00"),
+            vat_amount=Decimal(str(line_totals.vat)),
+            category=charge.category or "service", unit="pcs", taxable=True,
+            business_date=(date.fromisoformat(charge.charge_date)
+                           if charge.charge_date and _valid_iso_date(charge.charge_date) else None),
+            added_at=charge.created_at, added_by_id=charge.user_id,
+        ))
+        added += 1
+    if added:
+        invoice_service.recalc_invoice_totals(db, invoice)
+        if not invoice.is_draft:
+            invoice.status = (
+                "paid" if Decimal(str(invoice.balance or 0)) <= 0
+                else "partial" if Decimal(str(invoice.paid_amount or 0)) > 0
+                else "issued"
+            )
+    return added
+
+
+def _valid_iso_date(value: str) -> bool:
+    try:
+        date.fromisoformat(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _auto_extend_overdue_stays(db: Session, now_local=None) -> int:
+    """Extend checked-in stays one night at a time after their checkout time.
+
+    The expected checkout is the idempotency cursor: once a night is extended,
+    it advances by one day, so subsequent dashboard/room refreshes cannot add
+    that same night twice. If a draft or issued invoice already exists, an
+    explicitly labelled room-night line is added and invoice totals/balance
+    are recalculated in the same transaction.
+    """
+    now_local = now_local or local_now()
+    now_utc = now_local.astimezone(timezone.utc).replace(tzinfo=None)
+    stays = db.scalars(
+        select(Stay).where(
+            Stay.status == "checked_in",
+            or_(Stay.expected_checkout.is_not(None), Stay.check_out.is_not(None)),
+        ).with_for_update()
+    ).all()
+    changed = 0
+    for stay in stays:
+        checkout = stay.expected_checkout or stay.check_out
+        if checkout is None or checkout > now_utc:
+            continue
+        room = db.get(Room, stay.room_id)
+        guest = db.get(Guest, stay.guest_id) if stay.guest_id else None
+        if room is None or _is_demo_room(room) or (guest is not None and _is_demo_guest(guest)):
+            continue
+        invoice = None
+        if stay.invoice_number:
+            invoice = db.scalar(select(Invoice).options(selectinload(Invoice.items)).where(
+                Invoice.invoice_number == stay.invoice_number, Invoice.status != "void",
+            ).with_for_update())
+        if invoice is None:
+            invoice = db.scalar(select(Invoice).options(selectinload(Invoice.items)).where(
+                Invoice.stay_id == stay.id, Invoice.status != "void",
+            ).order_by(Invoice.id.desc()).limit(1).with_for_update())
+
+        original_checkout = checkout
+        nights_added = 0
+        while checkout <= now_utc:
+            checkout += timedelta(days=1)
+            nights_added += 1
+
+        if nights_added <= 0:
+            continue
+        stay.expected_checkout = checkout
+        stay.nights = max(1, (_business_date(checkout) - _business_date(stay.check_in)).days)
+        stay.updated_at = now_utc
+        if invoice is not None:
+            _sync_stay_invoice_extension(
+                db, stay, room, invoice, original_checkout, checkout,
+                label="Auto-extended stay", now_utc=now_utc,
+            )
+        conflicting_reservations = db.scalars(select(Reservation).where(
+            Reservation.room_id == room.id,
+            Reservation.status == "confirmed",
+            Reservation.check_in < checkout,
+            Reservation.check_out > now_utc,
+        ).order_by(Reservation.check_in).limit(10)).all()
+        conflict_note = (
+            "; conflicts with confirmed reservation(s): "
+            + ", ".join(str(item.id) for item in conflicting_reservations)
+            if conflicting_reservations else ""
+        )
+        db.add(AuditLog(
+            username="system", action="stay.auto_extend", entity="stay",
+            entity_id=str(stay.id),
+            detail=(f"room {room.number}; {nights_added} automatic night(s); "
+                    f"new expected checkout {checkout.isoformat()}{conflict_note}"),
+        ))
+        changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
 def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
     now_local = local_now()
+    _auto_extend_overdue_stays(db, now_local)
     start, end = business_window(now_local.date())
-    sales_invoices = [
-        invoice for invoice in db.scalars(select(Invoice).options(
-            selectinload(Invoice.guest), selectinload(Invoice.room)
-        ).where(
-            Invoice.issue_date >= start, Invoice.issue_date < end,
-            Invoice.status != "void", Invoice.is_draft.is_(False),
-        )).all()
-        if not _is_demo_invoice(invoice)
-    ]
     payment_ledger = db.scalars(
         select(models.Payment).options(selectinload(models.Payment.invoice)).where(
             models.Payment.paid_at >= start, models.Payment.paid_at < end,
@@ -884,14 +1102,14 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
     room_rows = []
     balances = dict(db.execute(
         select(Invoice.room_id, func.sum(Invoice.balance))
-        .where(Invoice.balance > 0, Invoice.status == "issued", Invoice.is_draft.is_(False), Invoice.room_id.is_not(None))
+        .where(Invoice.balance > 0, Invoice.status.in_(("issued", "partial")), Invoice.is_draft.is_(False), Invoice.room_id.is_not(None))
         .group_by(Invoice.room_id)
     ).all())
     today = now_local.date()
     for room in rooms:
         stay = stay_by_room.get(room.id)
         planned_checkout = (stay.expected_checkout or stay.check_out) if stay else None
-        checkout_today = bool(planned_checkout and planned_checkout.date() <= today)
+        checkout_today = bool(planned_checkout and _business_date(planned_checkout) <= today)
         room_rows.append({
             "room": room, "stay": stay,
             "guest": stay.guest.name if stay else "",
@@ -924,11 +1142,16 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
     occupied = sum(room.status == "occupied" for room in rooms)
     capacity = len(rooms)
     rate = round(occupied / capacity * 100) if capacity else 0
-    room_revenue = sum(
-        (Decimal(str(payment.amount or 0)) for payment in payment_ledger
-         if payment.invoice is not None and payment.invoice.room_id is not None),
-        Decimal('0'),
+    # Room revenue is the room-category share of posted collections, not the
+    # entire payment on an invoice that happens to contain a room. This keeps
+    # food/drink charges out of the room figure and includes partial receipts.
+    category_income = income_service.build_income(
+        db, now_local.date().isoformat(), now_local.date().isoformat(),
     )
+    room_revenue = Decimal(str(category_income["by_category"].get("Room Revenue", 0)))
+    yesterday_iso = (now_local.date() - timedelta(days=1)).isoformat()
+    yesterday_income = income_service.build_income(db, yesterday_iso, yesterday_iso)
+    yesterday_revenue = Decimal(str(yesterday_income.get("net_income", 0)))
     checkouts_today = sum(1 for row in room_rows if row["checkout_today"])
     available = sum(room.status == "available" for room in rooms)
     return {
@@ -936,7 +1159,8 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
         "room_filter": room_filter, "gross": float(gross), "net": float(net),
         "recent": recent, "cash_today": float(cash),
         "invoice_count": len({payment.invoice_id for payment in payment_ledger if payment.invoice_id is not None}),
-        "room_revenue": float(room_revenue), "occupied": occupied, "capacity": capacity,
+        "room_revenue": float(room_revenue), "yesterday_revenue": float(yesterday_revenue),
+        "occupied": occupied, "capacity": capacity,
         "occupancy_rate": rate, "available": available,
         "checkouts_today": checkouts_today,
     }
@@ -1077,10 +1301,7 @@ def required_password_change(
 
 @app.post("/logout")
 def logout(request: Request, csrf_token: str = Form("")):
-    try:
-        check_csrf(request, csrf_token)
-    except HTTPException:
-        pass
+    check_csrf(request, csrf_token)
     user_id = request.session.get("user_id")
     record_id = request.session.get("_session_record_id")
     if record_id and user_id:
@@ -1217,7 +1438,7 @@ def _filter_room_rows(rows: list[dict], filters: str = "attention", q: str = "")
                 row for row in rows
                 if row["status"] in {"occupied", "dirty"}
                 or (row["stay"] and (row["stay"].expected_checkout or row["stay"].check_out)
-                    and (row["stay"].expected_checkout or row["stay"].check_out).date() <= today)
+                    and _business_date(row["stay"].expected_checkout or row["stay"].check_out) <= today)
             ]
         else:
             valid = selected & set(ROOM_STATUS_PRIORITY)
@@ -1234,6 +1455,7 @@ def _filter_room_rows(rows: list[dict], filters: str = "attention", q: str = "")
 @app.get("/rooms", response_class=HTMLResponse)
 def rooms_page(request: Request, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
+    _auto_extend_overdue_stays(db)
     data = _room_board_data(db)
     data["room_rows"] = _filter_room_rows(data["room_rows"], "all")
     data["view"] = "grid"
@@ -1241,6 +1463,7 @@ def rooms_page(request: Request, db: Session = Depends(get_db)):
 
 
 def _room_board_data(db: Session) -> dict:
+    _auto_extend_overdue_stays(db)
     rooms = [room for room in db.scalars(
         select(Room).where(Room.active.is_(True)).order_by(Room.number)
     ).all() if not _is_demo_room(room)]
@@ -1252,17 +1475,17 @@ def _room_board_data(db: Session) -> dict:
         .where(Reservation.status == "confirmed")
         .order_by(Reservation.check_in)
     ).all()
-    # Reservation dates are stored as local-naive datetimes. Keep future
-    # bookings visible on the room board instead of treating the room as
-    # available until the check-in date arrives.
-    now_local_naive = now.replace(tzinfo=None)
+    # Reservation and stay timestamps are stored as UTC-naive datetimes.
+    # Compare them with UTC-naive now; local-naive comparisons hide bookings
+    # that are still active later in the Kathmandu evening.
+    now_utc_naive = now.astimezone(timezone.utc).replace(tzinfo=None)
     stay_by_room = {stay.room_id: stay for stay in stays}
     reservations_by_room = {}
     for reservation in reservations:
         reservations_by_room.setdefault(reservation.room_id, []).append(reservation)
     balances = dict(db.execute(
         select(Invoice.room_id, func.sum(Invoice.balance))
-        .where(Invoice.room_id.is_not(None), Invoice.balance > 0, Invoice.status == "issued")
+        .where(Invoice.room_id.is_not(None), Invoice.balance > 0, Invoice.status.in_(("issued", "partial")))
         .group_by(Invoice.room_id)
     ).all())
     rows = []
@@ -1270,15 +1493,19 @@ def _room_board_data(db: Session) -> dict:
         stay = stay_by_room.get(room.id)
         room_reservations = reservations_by_room.get(room.id, [])
         reservation = next(
-            (item for item in room_reservations
-             if item.check_out > now_local_naive),
-            room_reservations[0] if room_reservations else None,
+            (item for item in room_reservations if item.check_out > now_utc_naive),
+            None,
         )
+        reservation_conflict = next((item for item in room_reservations if
+            stay is not None
+            and item.check_in < (stay.expected_checkout or stay.check_out or now_utc_naive)
+            and item.check_out > now_utc_naive
+        ), None)
         if room.housekeeping_status == "maintenance" or room.status == "maintenance":
             status = "maintenance"
         elif stay:
             status = "occupied"
-        elif reservation and reservation.check_out > now_local_naive:
+        elif reservation and reservation.check_out > now_utc_naive:
             status = "reserved"
         elif room.housekeeping_status in {"dirty", "needs_cleaning"} or room.status == "dirty":
             status = "dirty"
@@ -1290,17 +1517,21 @@ def _room_board_data(db: Session) -> dict:
         if stay and stay.check_in:
             check_in_local = stay.check_in.replace(tzinfo=timezone.utc).astimezone(BUSINESS_TZ)
             delta = now - check_in_local
-            total_minutes = int(delta.total_seconds() // 60)
-            hours = total_minutes // 60
-            minutes = total_minutes % 60
-            if hours > 0:
-                stay_duration = f"{hours}h {minutes}m"
-            else:
-                stay_duration = f"{minutes}m"
+            total_minutes = max(0, int(delta.total_seconds() // 60))
+            days, remaining_minutes = divmod(total_minutes, 24 * 60)
+            hours, minutes = divmod(remaining_minutes, 60)
+            stay_duration = f"{days}d {hours}h {minutes}m"
 
         photos = _room_photo_gallery(room)
+        floor_value = (room.floor or "").strip().casefold()
+        block = "A" if floor_value in {"a", "1", "ground", "ground floor"} else "B"
         rows.append({
-            "room": room, "status": status, "stay": stay, "reservation": reservation,
+            "room": room, "block": block, "status": status, "stay": stay, "reservation": reservation,
+            "reservation_conflict": reservation_conflict,
+            "can_check_in": status == "available" or bool(
+                status == "reserved" and reservation is not None
+                and reservation.check_in <= now_utc_naive
+            ),
             "guest": stay.guest if stay else reservation.guest if reservation else None,
             "balance": float(balances.get(room.id, 0) or 0),
             "stay_duration": stay_duration,
@@ -1336,6 +1567,15 @@ def _room_action_response(message: str | None = None, kind: str = "success") -> 
     return Response(status_code=204, headers={
         "HX-Trigger": json.dumps(triggers)
     })
+
+
+def _room_action_result(request: Request, message: str | None = None, kind: str = "success"):
+    """Return an HTMX event or a browser redirect for progressive enhancement."""
+    if request.headers.get("HX-Request", "").lower() == "true":
+        return _room_action_response(message, kind)
+    return RedirectResponse(
+        toast_url("/rooms", message or "Room updated.", kind), status_code=303,
+    )
 
 
 def _guest_from_form(db: Session, value: str) -> Guest | None:
@@ -1395,7 +1635,11 @@ def _reverse_invoice_payments(db: Session, user: User, invoice: Invoice, reason:
     if paid:
         invoice.paid_amount = max(Decimal("0"), Decimal(str(invoice.paid_amount)) - paid)
         invoice.balance = Decimal(str(invoice.total)) - Decimal(str(invoice.paid_amount))
-        invoice.status = "paid" if invoice.balance <= 0 else "issued"
+        invoice.status = (
+            "paid" if invoice.balance <= 0
+            else "partial" if invoice.paid_amount > 0
+            else "issued"
+        )
 
 
 MAX_MONEY_INPUT = Decimal("100000000")  # 10 crore ceiling per field
@@ -1422,10 +1666,58 @@ def _draft_access(invoice: Invoice, user: User) -> None:
         raise HTTPException(403, "This draft receipt belongs to another staff account.")
 
 
+def _stay_has_shared_billing(db: Session, stay: Stay) -> bool:
+    """Detect sibling stays whose charges would be damaged by undoing one check-in."""
+    if stay.invoice_number:
+        sibling_invoice_stay = db.scalar(select(Stay.id).where(
+            Stay.id != stay.id,
+            Stay.invoice_number == stay.invoice_number,
+        ).limit(1))
+        if sibling_invoice_stay is not None:
+            return True
+
+    if stay.reservation_id:
+        reservation = db.get(Reservation, stay.reservation_id)
+        if reservation and reservation.booking_group_id:
+            sibling_group_stay = db.scalar(
+                select(Stay.id)
+                .join(Reservation, Stay.reservation_id == Reservation.id)
+                .where(
+                    Stay.id != stay.id,
+                    Stay.status == "checked_in",
+                    Reservation.booking_group_id == reservation.booking_group_id,
+                ).limit(1)
+            )
+            if sibling_group_stay is not None:
+                return True
+
+    draft = db.scalar(select(Invoice).where(
+        Invoice.stay_id == stay.id,
+        Invoice.status == "draft",
+    ))
+    if draft is not None:
+        room_labels = set(db.scalars(select(InvoiceItem.description).where(
+            InvoiceItem.invoice_id == draft.id,
+            InvoiceItem.category == "room",
+        )).all())
+        if room_labels:
+            siblings = db.scalars(select(Stay).where(
+                Stay.id != stay.id,
+                Stay.status == "checked_in",
+            )).all()
+            for sibling in siblings:
+                sibling_room = db.get(Room, sibling.room_id)
+                if sibling_room and f"Room {sibling_room.number} - {sibling_room.type}" in room_labels:
+                    return True
+    return False
+
+
 def _stay_folio(db: Session, stay: Stay) -> dict:
     room = db.get(Room, stay.room_id)
     if room is None:
         raise HTTPException(404, "The stay's room no longer exists.")
+    room_label = room.number
+    nightly_rate = stay.nightly_rate or room.nightly_rate
     charges = db.scalars(
         select(RoomCharge).where(RoomCharge.stay_id == stay.id)
         .order_by(RoomCharge.charge_date, RoomCharge.id)
@@ -1439,8 +1731,8 @@ def _stay_folio(db: Session, stay: Stay) -> dict:
         if charge.category == "room" and charge.description.startswith("Extra night")
     )
     lines = [Line(
-        description=f"Room {room.number} — {nights} night(s)",
-        qty=float(nights), unit_price=float(stay.nightly_rate or room.nightly_rate),
+        description=f"Room {room_label} — {nights} night(s)",
+        qty=float(nights), unit_price=float(nightly_rate),
         category="room",
     )]
     lines.extend(Line(
@@ -1462,6 +1754,15 @@ def _stay_folio(db: Session, stay: Stay) -> dict:
     return {"room": room, "charges": charges, "lines": lines, "nights": nights, "totals": totals}
 
 
+@app.get("/rooms/{room_id}/billing")
+def room_billing_target(request: Request, room_id: int, db: Session = Depends(get_db)):
+    """Open the billing workspace for this room, never the receipt detail page."""
+    user_or_redirect(request, db)
+    room = db.get(Room, room_id)
+    if room is None:
+        raise HTTPException(404, "Room not found.")
+    return RedirectResponse(f"/billing/create?room_id={room_id}", status_code=303)
+
 @app.get("/rooms/{room_id}/checkin", response_class=HTMLResponse)
 def room_checkin_modal(request: Request, room_id: int, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
@@ -1471,6 +1772,10 @@ def room_checkin_modal(request: Request, room_id: int, db: Session = Depends(get
     )
     if not room or not room_row or room_row["status"] not in {"available", "reserved"}:
         raise HTTPException(409, "This room cannot be checked in right now.")
+    if room_row["status"] == "reserved" and not room_row.get("can_check_in"):
+        booking = room_row.get("reservation")
+        arrival = local_datetime(booking.check_in, "%d %b %Y at %H:%M") if booking else "the scheduled arrival"
+        raise HTTPException(409, f"This room is reserved for {arrival}. Check-in is not available before the reservation starts.")
     start, end = business_window(local_now().date())
     reservation = db.scalar(select(Reservation).options(selectinload(Reservation.guest)).where(
         Reservation.room_id == room.id, Reservation.status == "confirmed",
@@ -1481,7 +1786,8 @@ def room_checkin_modal(request: Request, room_id: int, db: Session = Depends(get
         "guests": db.scalars(select(Guest).order_by(Guest.name)).all(),
         "now_local": local_now().strftime("%Y-%m-%dT%H:%M"),
         "checkout_local": (
-            local_datetime(reservation.check_out, "%Y-%m-%dT%H:%M") if reservation else ""
+            local_datetime(reservation.check_out, "%Y-%m-%dT%H:%M") if reservation
+            else datetime.combine(local_now().date() + timedelta(days=1), time(11, 0), BUSINESS_TZ).strftime("%Y-%m-%dT%H:%M")
         ),
         "guest_name_val": (
             reservation.guest_name or (reservation.guest.name if reservation.guest else "")
@@ -1524,6 +1830,10 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
         )
         if not room_row or room_row["status"] not in {"available", "reserved"}:
             raise ValueError("This room cannot be checked in right now (it may need cleaning or already be occupied).")
+        if room_row["status"] == "reserved" and not room_row.get("can_check_in"):
+            booking = room_row.get("reservation")
+            arrival = local_datetime(booking.check_in, "%d %b %Y at %H:%M") if booking else "the scheduled arrival"
+            raise ValueError(f"This room is reserved for {arrival}. Early check-in is blocked.")
 
         guest_id = str(form.get("guest_id", "")).strip()
         guest = _guest_from_form(db, guest_id)
@@ -1567,12 +1877,21 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
         check_in = _parse_local_datetime(str(form.get("check_in", "")), "check-in")
         checkout_raw = str(form.get("check_out", "")).strip()
         check_out = _parse_local_datetime(checkout_raw, "check-out") if checkout_raw else None
-        if check_out is not None and check_out <= check_in:
-            raise ValueError("Check-out date and time must be after check-in.")
         if reservation and not (reservation.check_in <= check_in < reservation.check_out):
             raise ValueError("Check-in must fall within the reservation dates.")
-        if check_out is None and reservation:
-            check_out = reservation.check_out
+        if check_out is None:
+            check_out = reservation.check_out if reservation else check_in + timedelta(days=1)
+        if check_out <= check_in:
+            raise ValueError("Check-out date and time must be after check-in.")
+        conflicting_reservation = db.scalar(select(Reservation.id).where(
+            Reservation.room_id == room.id,
+            Reservation.status == "confirmed",
+            Reservation.check_in < check_out,
+            Reservation.check_out > check_in,
+            Reservation.id != (reservation.id if reservation else -1),
+        ).limit(1))
+        if conflicting_reservation is not None:
+            raise ValueError("The requested stay overlaps another confirmed reservation.")
         if reservation:
             reservation.pre_checkin_room_status = room.status
             reservation.pre_checkin_housekeeping_status = room.housekeeping_status
@@ -1618,7 +1937,7 @@ async def room_checkin(request: Request, room_id: int, db: Session = Depends(get
         room.housekeeping_status = "clean"
 
         db.commit()
-        return _room_action_response(f'Room {room.number} checked in to {(guest.full_name or guest.name)}.')
+        return _room_action_result(request, f'Room {room.number} checked in to {(guest.full_name or guest.name)}.')
     except HTTPException as exc:
         db.rollback()
         if exc.status_code != 422:
@@ -1676,6 +1995,8 @@ def _combine_guest_folios(db: Session, stays: list[Stay]) -> dict:
     # Collect all charges from all stays
     for stay in stays:
         room = db.get(Room, stay.room_id)
+        room_label = room.number if room is not None else (stay.room_number or f"Room {stay.room_id}")
+        nightly_rate = stay.nightly_rate or (room.nightly_rate if room is not None else Decimal("0"))
         charges = db.scalars(
             select(RoomCharge).where(RoomCharge.stay_id == stay.id)
             .order_by(RoomCharge.charge_date, RoomCharge.id)
@@ -1694,9 +2015,9 @@ def _combine_guest_folios(db: Session, stays: list[Stay]) -> dict:
         
         # Room line for this stay
         all_lines.append(Line(
-            description=f"Room {room.number} — {nights} night(s)",
+            description=f"Room {room_label} — {nights} night(s)",
             qty=float(nights),
-            unit_price=float(stay.nightly_rate or room.nightly_rate),
+            unit_price=float(nightly_rate),
             category="room",
         ))
         
@@ -1731,6 +2052,32 @@ def _combine_guest_folios(db: Session, stays: list[Stay]) -> dict:
     }
 
 
+def _checkout_guest_name(stay: Stay, db: Session) -> str:
+    """Return a normalized display name for matching duplicate guest records."""
+    guest = db.get(Guest, stay.guest_id) if stay.guest_id else None
+    raw_name = stay.guest_name or ((guest.full_name or guest.name) if guest else "")
+    return " ".join((raw_name or "").split()).casefold()
+
+
+def _related_checkout_stays(db: Session, stay: Stay, invoice: Invoice | None) -> list[Stay]:
+    """Find checked-in sibling rooms on this exact invoice and guest identity."""
+    if invoice is None or not stay.invoice_number:
+        return []
+    candidates = db.scalars(
+        select(Stay).options(selectinload(Stay.room)).where(
+            Stay.status == "checked_in",
+            Stay.invoice_number == stay.invoice_number,
+            Stay.id != stay.id,
+        ).order_by(Stay.room_number, Stay.id)
+    ).all()
+    current_name = _checkout_guest_name(stay, db)
+    return [
+        candidate for candidate in candidates
+        if candidate.guest_id == stay.guest_id
+        or (current_name and _checkout_guest_name(candidate, db) == current_name)
+    ]
+
+
 @app.get("/rooms/{room_id}/checkout", response_class=HTMLResponse)
 def room_checkout_modal(request: Request, room_id: int, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
@@ -1747,10 +2094,13 @@ def room_checkout_modal(request: Request, room_id: int, db: Session = Depends(ge
         )
     ) if stay.invoice_number else None
     
+    related_checkout_stays = _related_checkout_stays(db, stay, invoiced)
     return render(request, "partials/room_checkout_modal.html", db, {
         "row": row,
         "payment_methods": _payment_methods(db),
         "invoiced_invoice": invoiced,
+        "checkout_stay_id": stay.id,
+        "related_checkout_stays": related_checkout_stays,
     })
 
 
@@ -1758,6 +2108,7 @@ def room_checkout_modal(request: Request, room_id: int, db: Session = Depends(ge
 def room_checkout(
     request: Request, room_id: int, csrf_token: str = Form(""),
     amount_paid: str = Form("0"), payment_method: str = Form("Cash"),
+    stay_id: int = Form(0), also_checkout_stay_ids: list[int] = Form([]),
     db: Session = Depends(get_db),
 ):
     user = user_or_redirect(request, db)
@@ -1766,12 +2117,38 @@ def room_checkout(
         check_csrf(request, csrf_token)
         room = lock_room(db, room_id)
         stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in").with_for_update())
-        if not room or not stay:
-            completed = db.scalar(
-                select(Invoice).where(Invoice.checkout_key == f"checkout:room:{room_id}")
+        if room is None:
+            raise ValueError("Room not found.")
+        requested_stay = db.get(Stay, stay_id) if stay_id else None
+        if requested_stay is not None and requested_stay.room_id == room_id:
+            if requested_stay.status == "checked_out" and requested_stay.checkout_key:
+                completed = db.scalar(select(Invoice).where(
+                    Invoice.invoice_number == requested_stay.invoice_number,
+                ))
+                if completed is not None:
+                    return _room_action_result(request,
+                        f"Room {room.number} was already checked out; receipt {completed.invoice_number} was kept.",
+                        "info",
+                    )
+            if stay is not None and stay.id != requested_stay.id:
+                raise ValueError("This checkout form belongs to a previous stay. Refresh the room before continuing.")
+        if stay is None:
+            completed_stay = requested_stay if (
+                requested_stay is not None and requested_stay.room_id == room_id
+                and requested_stay.status == "checked_out" and requested_stay.checkout_key
+            ) else db.scalar(
+                select(Stay).where(
+                    Stay.room_id == room_id, Stay.status == "checked_out",
+                    Stay.checkout_key.is_not(None),
+                ).order_by(Stay.check_out.desc(), Stay.id.desc()).limit(1)
             )
+            completed = db.scalar(
+                select(Invoice).where(
+                    Invoice.invoice_number == completed_stay.invoice_number
+                )
+            ) if completed_stay is not None else None
             if completed is not None:
-                return _room_action_response(
+                return _room_action_result(request,
                     f"Room {room.number} was already checked out; receipt {completed.invoice_number} was kept.",
                     "info",
                 )
@@ -1785,7 +2162,6 @@ def room_checkout(
         ) if stay.invoice_number else None
         if invoiced_invoice is None:
             raise ValueError("Cut and issue the room receipt before checking out this stay.")
-        
         try:
             paid_value = Decimal(amount_paid or "0")
         except InvalidOperation as exc:
@@ -1795,6 +2171,35 @@ def room_checkout(
         if payment_method not in _payment_methods(db):
             raise ValueError("Choose a valid payment method.")
         
+        if stay.guest_id is None or db.get(Guest, stay.guest_id) is None:
+            raise ValueError("The active stay has no valid guest record.")
+        guest = db.get(Guest, stay.guest_id)
+        if guest is None:
+            raise ValueError("The active stay has no valid guest record.")
+        stays_to_checkout = [stay]
+        for related_id in dict.fromkeys(also_checkout_stay_ids):
+            related_stay = db.scalar(select(Stay).where(
+                Stay.id == related_id, Stay.status == "checked_in"
+            ).with_for_update())
+            if related_stay is None:
+                raise ValueError("One of the selected related rooms is no longer checked in. Refresh and try again.")
+            same_guest = (
+                related_stay.guest_id == stay.guest_id
+                or (
+                    _checkout_guest_name(stay, db)
+                    and _checkout_guest_name(related_stay, db) == _checkout_guest_name(stay, db)
+                )
+            )
+            if not same_guest or related_stay.invoice_number != stay.invoice_number:
+                raise ValueError("You can only check out rooms belonging to this same guest and shared receipt.")
+            if related_stay.id != stay.id:
+                stays_to_checkout.append(related_stay)
+
+        # Sync every selected room's folio charges before validating the
+        # shared balance; sibling-room charges may have been added later.
+        for checkout_stay in stays_to_checkout:
+            _sync_stay_charges_to_invoice(db, checkout_stay, invoiced_invoice)
+
         balance = (
             Decimal(str(invoiced_invoice.balance)) if invoiced_invoice.balance is not None
             else Decimal("0.00")
@@ -1803,21 +2208,24 @@ def room_checkout(
             raise ValueError(
                 f"Amount received cannot exceed the outstanding invoice balance of {balance}."
             )
-        
-        if stay.guest_id is None or db.get(Guest, stay.guest_id) is None:
-            raise ValueError("The active stay has no valid guest record.")
-        guest = db.get(Guest, stay.guest_id)
+
         now = local_now()
         issue_date = now.astimezone(timezone.utc).replace(tzinfo=None)
-        transition_stay(db, user, stay, "checked_out", reason="Checkout completed")
-        stay.check_out = issue_date
-        stay.nights = max(1, (_business_date(stay.expected_checkout or issue_date) - _business_date(stay.check_in)).days)
-        room.status = "dirty"
-        room.housekeeping_status = "dirty"
-        if stay.reservation_id:
-            reservation = db.get(Reservation, stay.reservation_id)
-            if reservation:
-                transition_reservation(db, user, reservation, "checked_out", reason="Checkout completed")
+        checked_out_room_numbers = []
+        for checkout_stay in stays_to_checkout:
+            checkout_room = db.get(Room, checkout_stay.room_id)
+            if checkout_room is None:
+                raise ValueError("A selected room could not be found.")
+            transition_stay(db, user, checkout_stay, "checked_out", reason="Checkout completed")
+            checkout_stay.check_out = issue_date
+            checkout_stay.nights = max(1, (_business_date(checkout_stay.expected_checkout or issue_date) - _business_date(checkout_stay.check_in)).days)
+            checkout_room.status = "dirty"
+            checkout_room.housekeeping_status = "dirty"
+            checked_out_room_numbers.append(checkout_room.number)
+            if checkout_stay.reservation_id:
+                reservation = db.get(Reservation, checkout_stay.reservation_id)
+                if reservation:
+                    transition_reservation(db, user, reservation, "checked_out", reason="Checkout completed")
         if paid_value > 0:
             invoiced_invoice.paid_amount = (
                 Decimal(str(invoiced_invoice.paid_amount)) + paid_value
@@ -1825,7 +2233,11 @@ def room_checkout(
             invoiced_invoice.balance = (
                 Decimal(str(invoiced_invoice.total)) - Decimal(str(invoiced_invoice.paid_amount))
             ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            invoiced_invoice.status = "paid" if invoiced_invoice.balance <= 0 else "issued"
+            invoiced_invoice.status = (
+                "paid" if invoiced_invoice.balance <= 0
+                else "partial" if invoiced_invoice.paid_amount > 0
+                else "issued"
+            )
             db.add(Payment(
                 invoice=invoiced_invoice, amount=paid_value,
                 method=payment_method, received_by=user.username,
@@ -1835,11 +2247,15 @@ def room_checkout(
                 entry_type="payment", idempotency_key=f"checkout:{stay.id}:payment",
             ))
         
-        _audit(db, user, "stay.check_out", "stay", str(stay.id),
-               f"checked out room {room.number} for {guest.name}, settled against {invoiced_invoice.invoice_number}")
+        for checkout_stay in stays_to_checkout:
+            checkout_stay.checkout_key = f"checkout:stay:{checkout_stay.id}"
+            _audit(db, user, "stay.check_out", "stay", str(checkout_stay.id),
+                   f"checked out room {checkout_stay.room_number} for {guest.name}, settled against {invoiced_invoice.invoice_number}")
+        if not invoiced_invoice.checkout_key:
+            invoiced_invoice.checkout_key = stay.checkout_key
         db.commit()
-        
-        return _room_action_response(f'Room {room.number} checked out and settled against {invoiced_invoice.invoice_number}.')
+        room_list = ", ".join(str(number) for number in checked_out_room_numbers)
+        return _room_action_result(request, f'Room(s) {room_list} checked out and settled against {invoiced_invoice.invoice_number}.')
     
     except HTTPException as exc:
         db.rollback()
@@ -1853,6 +2269,8 @@ def room_checkout(
                 "payment_methods": _payment_methods(db),
                 "payment_method_val": payment_method,
                 "invoiced_invoice": invoiced_invoice,
+                "checkout_stay_id": row["stay"].id,
+                "related_checkout_stays": _related_checkout_stays(db, row["stay"], invoiced_invoice),
             }, status_code=200)
         raise
     except ValueError as exc:
@@ -1865,6 +2283,8 @@ def room_checkout(
                 "payment_methods": _payment_methods(db),
                 "payment_method_val": payment_method,
                 "invoiced_invoice": invoiced_invoice,
+                "checkout_stay_id": row["stay"].id,
+                "related_checkout_stays": _related_checkout_stays(db, row["stay"], invoiced_invoice),
             }, status_code=200)
         raise HTTPException(404, error_msg) from exc
 
@@ -1889,26 +2309,55 @@ async def room_extend(request: Request, room_id: int, db: Session = Depends(get_
     form = await request.form()
     try:
         check_csrf(request, str(form.get("csrf_token", "")))
-        stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in"))
-        if stay is None:
+        room = lock_room(db, room_id)
+        stay = db.scalar(
+            select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in")
+            .with_for_update()
+        )
+        if room is None or stay is None:
             raise ValueError("Only an active stay can be extended.")
         new_checkout = _parse_local_datetime(str(form.get("check_out", "")), "check-out")
         current_checkout = stay.expected_checkout or stay.check_out
         if current_checkout and new_checkout <= current_checkout:
             raise ValueError("The new check-out must be later than the current expected check-out.")
+        if new_checkout <= local_now().astimezone(timezone.utc).replace(tzinfo=None):
+            raise ValueError("The new check-out must be in the future.")
+        # Only the added extension window should be checked. A stale confirmed
+        # reservation overlapping the already-occupied dates must not block
+        # extending beyond the current checkout.
+        extension_start = current_checkout or stay.check_in
         overlap = db.scalar(select(Reservation.id).where(
             Reservation.room_id == room_id, Reservation.status == "confirmed",
             Reservation.check_in < new_checkout,
-            Reservation.check_out > (stay.check_in),
+            Reservation.check_out > extension_start,
         ).limit(1))
         if overlap is not None:
             raise ValueError("This extension conflicts with a confirmed reservation.")
+        old_checkout = current_checkout or stay.check_in
+        old_nights = stay.nights
         stay.expected_checkout = new_checkout
         stay.nights = max(1, (_business_date(new_checkout) - _business_date(stay.check_in)).days)
+        now_utc = local_now().astimezone(timezone.utc).replace(tzinfo=None)
+        stay.updated_at = now_utc
+        if stay.nights > old_nights:
+            extension_invoice = None
+            if stay.invoice_number:
+                extension_invoice = db.scalar(select(Invoice).options(selectinload(Invoice.items)).where(
+                    Invoice.invoice_number == stay.invoice_number, Invoice.status != "void",
+                ).with_for_update())
+            if extension_invoice is None:
+                extension_invoice = db.scalar(select(Invoice).options(selectinload(Invoice.items)).where(
+                    Invoice.stay_id == stay.id, Invoice.status != "void",
+                ).order_by(Invoice.id.desc()).limit(1).with_for_update())
+            if extension_invoice is not None:
+                _sync_stay_invoice_extension(
+                    db, stay, room, extension_invoice, old_checkout, new_checkout,
+                    label="Manual stay extension", now_utc=now_utc,
+                )
         _audit(db, user, "stay.extend", "stay", str(stay.id),
                f"room {room_id} expected check-out moved to {new_checkout.isoformat()}")
         db.commit()
-        return _room_action_response(f'Room {room.number} stay extended.')
+        return _room_action_result(request, f'Room {room.number} stay extended.')
     except HTTPException as exc:
         db.rollback()
         if exc.status_code != 422:
@@ -1942,7 +2391,9 @@ def room_charge_modal(request: Request, room_id: int, db: Session = Depends(get_
     stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in"))
     if room is None or stay is None:
         raise HTTPException(404, "Only an active stay can take charges.")
-    return render(request, "partials/room_charge_modal.html", db, {"room": room, "stay": stay})
+    return render(request, "partials/room_charge_modal.html", db, {
+        "room": room, "stay": stay, "idempotency_key": secrets.token_urlsafe(32),
+    })
 
 
 @app.post("/rooms/{room_id}/charge")
@@ -1951,8 +2402,13 @@ async def room_add_charge(request: Request, room_id: int, db: Session = Depends(
     form = await request.form()
     room = db.get(Room, room_id)
     stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in"))
+    idempotency_key = str(form.get("idempotency_key", "")).strip()[:100]
     try:
         check_csrf(request, str(form.get("csrf_token", "")))
+        if idempotency_key and db.scalar(select(RoomCharge.id).where(
+            RoomCharge.idempotency_key == idempotency_key,
+        )):
+            return _room_action_result(request, "This room charge was already recorded.", "info")
         if room is None or stay is None:
             raise ValueError("Only an active stay can take charges.")
         description = str(form.get("description", "")).strip()[:240]
@@ -1971,17 +2427,22 @@ async def room_add_charge(request: Request, room_id: int, db: Session = Depends(
         ):
             raise ValueError("Enter a description, positive quantity, and positive rate.")
         amount = (quantity * unit_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        db.add(RoomCharge(
+        charge = RoomCharge(
             stay_id=stay.id, room_number=room.number, description=description,
             category=category, quantity=quantity, unit_price=unit_price,
             amount=amount, charge_date=local_now().date().isoformat(),
             created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
-            user_id=user.id,
-        ))
+            user_id=user.id, idempotency_key=idempotency_key or None,
+        )
+        db.add(charge)
+        db.flush()
+        linked_invoice = _invoice_linked_to_stay(db, stay)
+        if linked_invoice is not None:
+            _sync_stay_charges_to_invoice(db, stay, linked_invoice)
         _audit(db, user, "room_charge.create", "stay", str(stay.id),
                f"{description} {amount:.2f}")
         db.commit()
-        return _room_action_response(f'Charge added to room {room.number}.')
+        return _room_action_result(request, f'Charge added to room {room.number}.')
     except HTTPException as exc:
         db.rollback()
         if exc.status_code != 422:
@@ -1995,7 +2456,15 @@ async def room_add_charge(request: Request, room_id: int, db: Session = Depends(
             "quantity_val": str(form.get("quantity", "1")),
             "rate_val": str(form.get("unit_price", "")),
             "selected_category": str(form.get("category", "service")),
+            "idempotency_key": idempotency_key or secrets.token_urlsafe(32),
         }, status_code=200)
+    except IntegrityError as exc:
+        db.rollback()
+        if idempotency_key and db.scalar(select(RoomCharge.id).where(
+            RoomCharge.idempotency_key == idempotency_key,
+        )):
+            return _room_action_result(request, "This room charge was already recorded.", "info")
+        raise HTTPException(409, "The room folio changed while saving. Refresh and try again.") from exc
     except (InvalidOperation, ValueError) as exc:
         db.rollback()
         if room is None or stay is None:
@@ -2007,6 +2476,7 @@ async def room_add_charge(request: Request, room_id: int, db: Session = Depends(
             "quantity_val": str(form.get("quantity", "1")),
             "rate_val": str(form.get("unit_price", "")),
             "selected_category": str(form.get("category", "service")),
+            "idempotency_key": idempotency_key or secrets.token_urlsafe(32),
         }, status_code=200)
 
 
@@ -2076,7 +2546,7 @@ async def room_set_rate(request: Request, room_id: int, db: Session = Depends(ge
             f"nightly rate set to {room.nightly_rate:.2f} ({rate_source})",
         )
         db.commit()
-        return _room_action_response(f'Rate updated for room {room.number}.')
+        return _room_action_result(request, f'Rate updated for room {room.number}.')
     except HTTPException:
         db.rollback()
         raise
@@ -2120,7 +2590,7 @@ def room_set_maintenance(
     room.status = "maintenance" if state == "maintenance" else "available"
     _audit(db, user, "room.maintenance", "room", room.number, f"state set to {state}")
     db.commit()
-    return _room_action_response(f'Room {room.number} marked {state}.')
+    return _room_action_result(request, f'Room {room.number} marked {state}.')
 
 
 @app.post("/rooms/{room_id}/clean")
@@ -2137,8 +2607,8 @@ def room_mark_clean(request: Request, room_id: int, csrf_token: str = Form(""), 
         room.housekeeping_status = "clean"
         _audit(db, user, "room.housekeeping", "room", room.number, "housekeeping set to clean")
         db.commit()
-        return _room_action_response(f'Room {room.number} marked clean.')
-    return _room_action_response("Room already clean.", "info")
+        return _room_action_result(request, f'Room {room.number} marked clean.')
+    return _room_action_result(request, "Room already clean.", "info")
 
 
 @app.get("/rooms/inventory", response_class=HTMLResponse)
@@ -2370,7 +2840,7 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
     if idempotency_key:
         existing = db.scalar(select(Reservation).where(Reservation.idempotency_key == idempotency_key))
         if existing is not None:
-            return _room_action_response(f"Reservation already created for room {existing.room_number or room_id}.", "info")
+            return _room_action_result(request, f"Reservation already created for room {existing.room_number or room_id}.", "info")
     room = lock_room(db, room_id)
     if not room:
         raise HTTPException(404, "Room not found.")
@@ -2481,14 +2951,14 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
         db.commit()
         message = f'Reservation created for room {room.number}.'
         if request.headers.get("HX-Request", "").lower() == "true":
-            return _room_action_response(message)
+            return _room_action_result(request, message)
         return RedirectResponse(toast_url("/rooms", message, "success"), status_code=303)
     except IntegrityError as exc:
         db.rollback()
         if idempotency_key:
             existing = db.scalar(select(Reservation).where(Reservation.idempotency_key == idempotency_key))
             if existing is not None:
-                return _room_action_response(f"Reservation already created for room {existing.room_number or room_id}.", "info")
+                return _room_action_result(request, f"Reservation already created for room {existing.room_number or room_id}.", "info")
         raise HTTPException(409, "This reservation could not be saved because the room or guest data changed. Please retry.") from exc
     except (HTTPException, ValueError, InvalidOperation) as exc:
         db.rollback()
@@ -2595,7 +3065,7 @@ async def reservation_edit(request: Request, reservation_id: int, db: Session = 
             reservation.deposit_status = "unapplied"
         _audit(db, user, "reservation.edit", "reservation", str(reservation.id), "reservation details updated")
         db.commit()
-        return _room_action_response(f"Reservation for room {room.number} updated.")
+        return _room_action_result(request, f"Reservation for room {room.number} updated.")
     except (HTTPException, ValueError, InvalidOperation, IntegrityError) as exc:
         db.rollback()
         return render(request, "partials/room_reserve_modal.html", db, {
@@ -2609,6 +3079,159 @@ async def reservation_edit(request: Request, reservation_id: int, db: Session = 
             "rate_val": str(form.get("nightly_rate", "")), "deposit_val": str(form.get("deposit", "")),
             "notes_val": str(form.get("notes", "")),
         }, status_code=200)
+
+
+@app.get("/reservations/new", response_class=HTMLResponse)
+def reservation_group_form(request: Request, db: Session = Depends(get_db)):
+    user_or_redirect(request, db)
+    rooms = db.scalars(
+        select(Room).where(
+            Room.active.is_(True),
+            Room.status.not_in(("dirty", "maintenance")),
+            Room.housekeeping_status.not_in(("dirty", "needs_cleaning", "maintenance")),
+        ).order_by(Room.floor, Room.number)
+    ).all()
+    guests = db.scalars(
+        select(Guest).where(Guest.active.is_(True)).order_by(Guest.name)
+    ).all()
+    return render(request, "reservation_group.html", db, {
+        "rooms": rooms,
+        "guests": guests,
+        "checkin_local": (local_now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
+        "checkout_local": (local_now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
+        "group_submission_key": secrets.token_urlsafe(24),
+    })
+
+
+@app.post("/reservations/group")
+async def reservation_group_create(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    group_id = str(form.get("group_submission_key", "")).strip()[:80]
+    existing_group = db.scalar(select(Reservation).where(Reservation.booking_group_id == group_id)) if group_id else None
+    if existing_group is not None:
+        return RedirectResponse(toast_url(
+            "/reservations?status=confirmed",
+            "This shared booking was already saved; no duplicate rooms were reserved.", "info",
+        ), status_code=303)
+
+    try:
+        room_ids = []
+        for raw in form.getlist("room_ids"):
+            value = str(raw).strip()
+            if not value.isdigit():
+                raise ValueError("Select valid rooms for this shared booking.")
+            room_id = int(value)
+            if room_id not in room_ids:
+                room_ids.append(room_id)
+        if not room_ids:
+            raise ValueError("Select at least one room.")
+        if len(room_ids) > 30:
+            raise ValueError("A shared booking can include up to 30 rooms at a time.")
+
+        guest_id_raw = str(form.get("guest_id", "")).strip()
+        guest = _guest_from_form(db, guest_id_raw)
+        if guest_id_raw and (not guest_id_raw.isdigit() or guest is None):
+            raise ValueError("The selected guest no longer exists. Refresh and try again.")
+        name = str(form.get("guest_name", "")).strip()[:160]
+        phone = str(form.get("phone", "")).strip()[:40]
+        email = str(form.get("email", "")).strip()[:180]
+        address = str(form.get("address", "")).strip()[:240]
+        if guest is None:
+            if not name:
+                raise ValueError("Select an existing guest or enter a guest name.")
+            guest = Guest(
+                name=name, phone=phone or None, email=email, address=address,
+                created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None),
+            )
+            db.add(guest)
+            db.flush()
+        elif not guest.active:
+            raise ValueError("Select an active guest.")
+        else:
+            if email:
+                guest.email = email
+            if address:
+                guest.address = address
+
+        check_in = _parse_local_datetime(str(form.get("check_in", "")), "check-in")
+        check_out = _parse_local_datetime(str(form.get("check_out", "")), "check-out")
+        if check_out <= check_in:
+            raise ValueError("Expected check-out must be after check-in.")
+        notes = str(form.get("notes", "")).strip()
+        if len(notes) > 1000:
+            raise ValueError("Reservation notes must be 1,000 characters or fewer.")
+        try:
+            deposit_each = Decimal(str(form.get("deposit_per_room", "0") or "0"))
+        except InvalidOperation as exc:
+            raise ValueError("Deposit per room must be a valid amount.") from exc
+        if not deposit_each.is_finite() or deposit_each < 0 or deposit_each > Decimal("9999999999.99"):
+            raise ValueError("Deposit per room must be a non-negative valid amount.")
+        deposit_each = deposit_each.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        selected_rooms = []
+        active_checkout = func.coalesce(Stay.expected_checkout, Stay.check_out)
+        for room_id in room_ids:
+            room = lock_room(db, room_id)
+            if room is None or not room.active:
+                raise ValueError("One of the selected rooms is no longer active. Refresh and try again.")
+            if room.status in {"dirty", "maintenance"} or room.housekeeping_status in {"dirty", "needs_cleaning", "maintenance"}:
+                raise ValueError(f"Room {room.number} is out of service or awaiting cleaning.")
+            active_stay = db.scalar(select(Stay.id).where(
+                Stay.room_id == room.id, Stay.status == "checked_in",
+                Stay.check_in < check_out,
+                or_(active_checkout.is_(None), active_checkout > check_in),
+            ).limit(1))
+            if active_stay is not None:
+                raise ValueError(f"Room {room.number} has an overlapping active stay.")
+            overlap = db.scalar(select(Reservation.id).where(
+                Reservation.room_id == room.id,
+                Reservation.status.in_(("confirmed", "checked_in")),
+                Reservation.check_in < check_out, Reservation.check_out > check_in,
+            ).limit(1))
+            if overlap is not None:
+                raise ValueError(f"Room {room.number} is already reserved for part of these dates.")
+            selected_rooms.append(room)
+
+        now_utc = local_now().astimezone(timezone.utc).replace(tzinfo=None)
+        business_date = _business_date(now_utc).isoformat()
+        group_id = group_id or secrets.token_urlsafe(24)
+        for room in selected_rooms:
+            reservation = Reservation(
+                room_id=room.id, guest_id=guest.id,
+                guest_name=name or guest.full_name or guest.name,
+                guest_phone=phone or guest.phone or "",
+                guest_email=email or guest.email or "",
+                guest_address=address or guest.address or "",
+                guest_pan=guest.pan_vat_number or "",
+                check_in=check_in, check_out=check_out,
+                nightly_rate=Decimal(str(room.nightly_rate)).quantize(Decimal("0.01")),
+                deposit=deposit_each, source="front desk", notes=notes,
+                status="confirmed", booking_group_id=group_id,
+                idempotency_key=f"{group_id}:{room.id}"[:80],
+                business_date=business_date, created_at=now_utc, user_id=user.id,
+            )
+            db.add(reservation)
+            if room.status == "available":
+                room.status = "reserved"
+            _audit(db, user, "reservation.create", "reservation", room.number,
+                   f"shared booking {group_id} · {guest.name} · {check_in.isoformat()} to {check_out.isoformat()}")
+        db.commit()
+        room_labels = ", ".join(room.number for room in selected_rooms)
+        message = (
+            f"Shared booking created for {len(selected_rooms)} rooms ({room_labels}). "
+            "Check in each room, then add all occupied rooms to one Billing receipt."
+        )
+        return RedirectResponse(toast_url("/reservations?status=confirmed", message, "success"), status_code=303)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "The shared booking could not be saved because room or guest data changed. Refresh and retry.") from exc
+    except (HTTPException, ValueError, InvalidOperation) as exc:
+        db.rollback()
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.get("/reservations", response_class=HTMLResponse)
@@ -2649,8 +3272,20 @@ def reservations_page(
         query = query.where(
             Reservation.check_in < datetime.combine(end_date + timedelta(days=1), time.min)
         )
+    reservation_rows = db.scalars(query).all()
+    group_counts: dict[str, int] = {}
+    group_ids = {row.booking_group_id for row in reservation_rows if row.booking_group_id}
+    if group_ids:
+        for group_id, count in db.execute(
+            select(Reservation.booking_group_id, func.count(Reservation.id))
+            .where(Reservation.booking_group_id.in_(group_ids))
+            .group_by(Reservation.booking_group_id)
+        ).all():
+            if group_id:
+                group_counts[group_id] = int(count)
     return render(request, "reservations.html", db, {
-        "reservations": db.scalars(query).all(),
+        "reservations": reservation_rows,
+        "booking_group_counts": group_counts,
         "status_filter": status,
         "room_filter": room_filter,
         "check_in_filter": check_in,
@@ -2726,6 +3361,12 @@ async def reservation_cancel_checkin(
     stay = db.scalar(select(Stay).where(Stay.reservation_id == reservation.id, Stay.status == "checked_in"))
     if stay is None:
         raise HTTPException(409, "No active check-in is linked to this reservation.")
+    if _stay_has_shared_billing(db, stay):
+        raise HTTPException(
+            409,
+            "This room is part of a shared multi-room bill. Undoing one check-in could invalidate "
+            "the other room's charges; use the normal checkout workflow instead.",
+        )
 
     room = lock_room(db, stay.room_id)
     invoice = db.scalar(select(Invoice).where(Invoice.stay_id == stay.id, Invoice.status != "void"))
@@ -2763,6 +3404,12 @@ async def room_cancel_checkin(
     stay = db.scalar(select(Stay).where(Stay.room_id == room_id, Stay.status == "checked_in"))
     if room is None or stay is None:
         return RedirectResponse(toast_url("/rooms", "Check-in was already undone.", "info"), status_code=303)
+    if _stay_has_shared_billing(db, stay):
+        raise HTTPException(
+            409,
+            "This room is part of a shared multi-room bill. Undoing one check-in could invalidate "
+            "the other room's charges; use the normal checkout workflow instead.",
+        )
     reason = str(form.get("cancel_reason", "")).strip()
     if not reason:
         raise HTTPException(422, "A reason is required to undo check-in.")
@@ -3080,10 +3727,10 @@ def invoices_page(request: Request, q: str = "", status: str = "all", room_id: i
         query = query.outerjoin(Guest).outerjoin(Room).where(
             or_(Invoice.invoice_number.ilike(term), Guest.name.ilike(term), Room.number.ilike(term))
         )
-    if status in {"issued", "paid", "void", "draft"}:
+    if status in {"issued", "partial", "paid", "void", "draft"}:
         query = query.where(Invoice.status == status)
     if status == "outstanding":
-        query = query.where(Invoice.status == "issued", Invoice.balance > 0)
+        query = query.where(Invoice.status.in_(("issued", "partial")), Invoice.balance > 0)
     if room_id is not None:
         selected_room = db.get(Room, room_id)
         if selected_room is None:
@@ -3093,9 +3740,7 @@ def invoices_page(request: Request, q: str = "", status: str = "all", room_id: i
         invoice for invoice in db.scalars(query.limit(1000)).all()
         if not _is_demo_invoice(invoice)
     ][:300]
-    room_number_label = selected_room.number if selected_room else (
-        db.get(Room, room_id).number if room_id else ""
-    )
+    room_number_label = selected_room.number if selected_room else ""
     return render(request, "invoices.html", db,
                    {"invoices": invoices, "q": q,
                     "status_filter": status, "room_id": room_id,
@@ -3129,6 +3774,7 @@ def _billing_page_data(db: Session) -> dict:
         "draft_payload": None,
         "draft_kots": [],
         "prefill_invoice_number": None,
+        "submission_key": secrets.token_urlsafe(32),
     }
 
 
@@ -3138,6 +3784,7 @@ def _occupied_stay_data(db: Session) -> dict[str, dict]:
     Lets the billing workspace bill occupied rooms and preload a stay's
     charges (dishes, services, extra nights) until checkout.
     """
+    _auto_extend_overdue_stays(db)
     data: dict[str, dict] = {}
     stays = db.scalars(select(Stay).where(Stay.status == "checked_in")).all()
     for stay in stays:
@@ -3491,19 +4138,16 @@ def _kot_guest(db: Session, guest_id) -> Guest | None:
 async def billing_create_walkin(request: Request, db: Session = Depends(get_db)):
     user = user_or_redirect(request, db)
     form = await request.form()
-    try:
-        check_csrf(request, str(form.get("csrf_token", "")))
-    except HTTPException:
-        pass
+    check_csrf(request, str(form.get("csrf_token", "")))
 
     guest = guest_service.get_or_create_guest(
         db,
-        name=form.get("guest_name", "") or form.get("name", ""),
-        phone=form.get("guest_phone", "") or form.get("phone", ""),
-        email=form.get("guest_email", "") or form.get("email", ""),
-        address=form.get("guest_address", "") or form.get("address", ""),
-        pan_vat=form.get("guest_pan", "") or form.get("pan_vat", ""),
-        customer_type=form.get("customer_type", "individual") or "individual",
+        name=_form_text(form, "guest_name") or _form_text(form, "name"),
+        phone=_form_text(form, "guest_phone") or _form_text(form, "phone"),
+        email=_form_text(form, "guest_email") or _form_text(form, "email"),
+        address=_form_text(form, "guest_address") or _form_text(form, "address"),
+        pan_vat=_form_text(form, "guest_pan") or _form_text(form, "pan_vat"),
+        customer_type=_form_text(form, "customer_type", "individual") or "individual",
     )
 
     settings = _billing_settings(db)
@@ -3533,6 +4177,29 @@ def new_invoice_page(
     user = user_or_redirect(request, db)
     page_data = _billing_page_data(db)
     draft = None
+    # When another room from the same shared reservation is opened, resume
+    # that guest's existing draft instead of starting a second receipt.
+    if draft_id is None and room_id is not None:
+        active_room_stay = db.scalar(select(Stay).where(
+            Stay.room_id == room_id, Stay.status == "checked_in"
+        ))
+        if active_room_stay and active_room_stay.guest_id:
+            group_room_ids = {room_id}
+            if active_room_stay.reservation_id:
+                active_reservation = db.get(Reservation, active_room_stay.reservation_id)
+                if active_reservation and active_reservation.booking_group_id:
+                    group_room_ids.update(db.scalars(select(Reservation.room_id).where(
+                        Reservation.booking_group_id == active_reservation.booking_group_id
+                    )).all())
+            matching_drafts = db.scalars(
+                select(Invoice).options(selectinload(Invoice.items)).where(
+                    Invoice.status == "draft",
+                    Invoice.guest_id == active_room_stay.guest_id,
+                    Invoice.room_id.in_(group_room_ids),
+                ).order_by(Invoice.id.desc())
+            ).all()
+            if matching_drafts:
+                draft_id = matching_drafts[0].id
     if draft_id is not None:
         draft = db.scalar(
             select(Invoice)
@@ -3596,8 +4263,34 @@ def new_invoice_page(
                 for item in draft.items
             ],
         }
+        if room_id is not None:
+            selected_room = db.get(Room, room_id)
+            selected_stay = db.scalar(select(Stay).where(
+                Stay.room_id == room_id, Stay.status == "checked_in"
+            ))
+            already_in_draft = any(
+                item.get("room_id") == room_id
+                for item in page_data["draft_payload"]["items"]
+            )
+            if selected_room and selected_stay and not already_in_draft:
+                nights_for_room = max(1, int(selected_stay.nights or draft.nights or 1))
+                nightly_rate = selected_stay.rate_per_night or selected_stay.nightly_rate or selected_room.nightly_rate
+                page_data["draft_payload"]["items"].append({
+                    "key": f"room_{selected_room.id}_shared_draft",
+                    "room_id": selected_room.id,
+                    "description": f"Room {selected_room.number} - {selected_room.type}",
+                    "short": f"Room {selected_room.number} - {selected_room.type}",
+                    "quantity": nights_for_room,
+                    "rate": float(nightly_rate or 0),
+                    "discount": 0,
+                    "taxable": True,
+                    "category": "room",
+                    "kot_id": None,
+                })
+            page_data["toast_message"] = f"Resumed shared draft {draft.invoice_number} for this guest."
+            page_data["toast_type"] = "info"
     elif room_id is not None:
-        # Room opened straight from the board (double-click): preload its
+        # Room opened straight from the board: preload its stay folio (room nights + dishes/services).
         # stay folio (room nights + dishes/services) so nothing is lost
         # before checkout.
         prefill = _billing_room_prefill(db, room_id)
@@ -3613,16 +4306,19 @@ def new_invoice_page(
                 page_data["prefill_invoice_number"] = stay_invoice
                 page_data["draft_payload"] = None
                 # Load the existing invoice items so they can be continued
-                existing_invoice = db.scalar(
-                    select(Invoice)
-                    .options(selectinload(Invoice.items))
-                    .where(Invoice.stay_id == stay.id, Invoice.status != "void")
-                )
+                existing_invoice = _invoice_linked_to_stay(db, stay)
+                if existing_invoice is not None:
+                    existing_invoice = db.scalar(
+                        select(Invoice).options(selectinload(Invoice.items)).where(Invoice.id == existing_invoice.id)
+                    )
+                    page_data["prefill_invoice_id"] = existing_invoice.id if existing_invoice else None
                 if existing_invoice and existing_invoice.items:
                     page_data["existing_invoice_items"] = [
                         {
                             "key": f"existing_{item.id}",
-                            "room_id": item.room_id if item.description.startswith("Room ") else None,
+                            "room_id": next((candidate.id for candidate in page_data["rooms"]
+                                             if item.description.startswith(f"Room {candidate.number}")),
+                                            existing_invoice.room_id if item.description.startswith("Room ") else None),
                             "description": item.description,
                             "short": item.description,
                             "quantity": float(item.quantity),
@@ -3653,10 +4349,7 @@ def new_invoice_page(
 async def billing_add_item(request: Request, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
     form = await request.form()
-    try:
-        check_csrf(request, str(form.get("csrf_token", "")))
-    except HTTPException:
-        pass
+    check_csrf(request, str(form.get("csrf_token", "")))
     kind = str(form.get("kind", ""))
     key = secrets.token_urlsafe(8)
     try:
@@ -3699,10 +4392,7 @@ async def billing_add_item(request: Request, db: Session = Depends(get_db)):
 async def billing_remove_item(request: Request, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
     form = await request.form()
-    try:
-        check_csrf(request, str(form.get("csrf_token", "")))
-    except HTTPException:
-        pass
+    check_csrf(request, str(form.get("csrf_token", "")))
     key = str(form.get("key", ""))
     return Response(status_code=204, headers={"HX-Trigger": json.dumps({"billing-item-removed": {"key": key}})})
 
@@ -3718,6 +4408,8 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
     user = user_or_redirect(request, db)
     form = await request.form()
     invoice = None
+    submission_key = str(form.get("submission_key", "")).strip()[:100]
+    action = str(form.get("action", "issue"))
     try:
         check_csrf(request, str(form.get("csrf_token", "")))
         rows = json.loads(str(form.get("line_items", "[]")))
@@ -3799,6 +4491,31 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
                     f"Room {room.number} is not available for billing right now "
                     f"(status: {room.status.replace('_', ' ')})."
                 )
+            active_stay = db.scalar(select(Stay).where(
+                Stay.room_id == room.id, Stay.status == "checked_in"
+            ))
+            if room.status == "available" and active_stay is not None:
+                raise ValueError(
+                    f"Room {room.number} has an active check-in but is marked available. "
+                    "Refresh the room board and resolve the room status before billing."
+                )
+            if room.status == "occupied" and active_stay is None:
+                raise ValueError(
+                    f"Room {room.number} is marked occupied but has no active stay. "
+                    "Use the room check-in workflow before billing."
+                )
+            if room.status == "available":
+                overlapping_reservation = db.scalar(select(Reservation.id).where(
+                    Reservation.room_id == room.id,
+                    Reservation.status == "confirmed",
+                    Reservation.check_in < check_out,
+                    Reservation.check_out > check_in,
+                ).limit(1))
+                if overlapping_reservation is not None:
+                    raise ValueError(
+                        f"Room {room.number} has a confirmed reservation overlapping "
+                        "the selected stay dates. Check in through the room check-in workflow first."
+                    )
         invoice_date_val = str(form.get("invoice_date", local_now().date().isoformat()))
         try:
             invoice_date = datetime.fromisoformat(invoice_date_val)
@@ -3808,6 +4525,22 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
         action = str(form.get("action", "issue"))
         if action not in {"draft", "issue", "print", "pdf", "preview"}:
             raise ValueError("Choose a valid receipt action.")
+        if submission_key and action != "preview":
+            existing_submission = db.scalar(select(Invoice).where(
+                Invoice.submission_key == submission_key,
+            ))
+            if existing_submission is not None:
+                if action == "print":
+                    target = f"/billing/invoices/{existing_submission.id}/receipt"
+                elif action == "pdf":
+                    target = f"/billing/invoices/{existing_submission.id}/pdf"
+                else:
+                    target = f"/invoices?q={existing_submission.invoice_number}"
+                return RedirectResponse(toast_url(
+                    target,
+                    f"Receipt {existing_submission.invoice_number} was already saved; no duplicate was created.",
+                    "info",
+                ), status_code=303)
         try:
             kot_pages_raw = json.loads(str(form.get("kots_data_json", "[]") or "[]"))
         except (TypeError, ValueError):
@@ -3888,6 +4621,11 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
             if existing_draft is None:
                 raise ValueError("This receipt is no longer a draft. Refresh and try again.")
             _draft_access(existing_draft, user)
+            if guest is None or existing_draft.guest_id != guest.id:
+                raise ValueError(
+                    "This draft belongs to a different guest. Reopen the original guest's draft "
+                    "or start a new receipt."
+                )
 
         # In-memory preview mode: renders printable preview without creating duplicate DB records
         if action == "preview":
@@ -3966,7 +4704,7 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
                         room_id=room.id,
                         guest_id=guest.id,
                         check_in=check_in,
-                        check_out=check_out,
+                        check_out=None,
                         expected_checkout=check_out,
                         nights=nights,
                         nightly_rate=room.nightly_rate,
@@ -4003,8 +4741,9 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
                     if existing_stay:
                         # Keep an existing draft stay in sync if the guest
                         # changes details before issuing the receipt.
-                        existing_stay.check_in = check_in
-                        existing_stay.check_out = check_out
+                        # Billing may update the planned departure, but it
+                        # must never rewrite the actual check-in/check-out
+                        # timestamps of an already active stay.
                         existing_stay.expected_checkout = check_out
                         existing_stay.nights = nights
                         existing_stay.guest_name = guest.full_name or guest.name
@@ -4058,6 +4797,8 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
         invoice.prepared_by = user.username
         invoice.received_by = str(form.get("received_by", "")).strip()[:80]
         invoice.user_id = user.id
+        if not invoice.submission_key:
+            invoice.submission_key = submission_key or None
         invoice.items.clear()
         created_items = []
         for (line, _room_id), row_key, row_kot_id in zip(parsed, row_keys, row_kot_ids):
@@ -4123,6 +4864,8 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
                     target.kot_id = kot.id
             _audit(db, user, "kot.create", "kot", kot.kot_number,
                    f"{page['table_number'] or 'Walk-in'} · {len(page['items'])} items")
+        for stay_row in stay_rows:
+            _sync_stay_charges_to_invoice(db, stay_row, invoice)
         if action != "draft":
             # The invoice now carries the stay total; keep the room occupied
             # and let checkout settle this invoice instead of issuing a new one.
@@ -4149,9 +4892,32 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
     except HTTPException:
         db.rollback()
         raise
-    except (ValueError, TypeError, InvalidOperation, IntegrityError) as exc:
+    except IntegrityError:
+        db.rollback()
+        existing_submission = db.scalar(select(Invoice).where(
+            Invoice.submission_key == submission_key,
+        )) if submission_key else None
+        if existing_submission is not None:
+            if action == "print":
+                target = f"/billing/invoices/{existing_submission.id}/receipt"
+            elif action == "pdf":
+                target = f"/billing/invoices/{existing_submission.id}/pdf"
+            else:
+                target = f"/invoices?q={existing_submission.invoice_number}"
+            return RedirectResponse(toast_url(
+                target,
+                f"Receipt {existing_submission.invoice_number} was already saved; no duplicate was created.",
+                "info",
+            ), status_code=303)
+        page_data = _billing_page_data(db)
+        page_data["submission_key"] = submission_key or page_data["submission_key"]
+        page_data["error"] = "The receipt could not be saved because another transaction changed the billing data. Please review and try again."
+        page_data["server_toast"] = toast_event(page_data["error"], "error")
+        return render(request, "new_invoice.html", db, page_data, status_code=409)
+    except (ValueError, TypeError, InvalidOperation) as exc:
         db.rollback()
         page_data = _billing_page_data(db)
+        page_data["submission_key"] = submission_key or page_data["submission_key"]
         page_data["error"] = str(exc)
         page_data["server_toast"] = toast_event(str(exc), "error")
         return render(request, "new_invoice.html", db, page_data, status_code=422)
@@ -4467,9 +5233,22 @@ def _kot_delete_blocker(db: Session, kot: Kot) -> str | None:
     if charge_on_invoice:
         return "This KOT is already on a receipt."
     billed_items = db.scalar(
-        select(func.count(InvoiceItem.id)).where(InvoiceItem.kot_id == kot.id)
+        select(func.count(InvoiceItem.id)).join(
+            Invoice, InvoiceItem.invoice_id == Invoice.id,
+        ).where(
+            InvoiceItem.kot_id == kot.id, Invoice.status != "void",
+        )
     )
-    if billed_items:
+    linked_charge_items = db.scalar(
+        select(func.count(InvoiceItem.id)).join(
+            Invoice, InvoiceItem.invoice_id == Invoice.id,
+        ).join(
+            RoomCharge, InvoiceItem.room_charge_id == RoomCharge.id,
+        ).where(
+            RoomCharge.kot_id == kot.id, Invoice.status != "void",
+        )
+    )
+    if billed_items or linked_charge_items:
         return "This KOT is already on a receipt."
     return None
 
@@ -4791,7 +5570,6 @@ async def mobile_kot_save(request: Request, db: Session = Depends(get_db)):
     if walk_in:
         guest_name = str(payload.get("guest_name") or "").strip()[:160] or "Walk-in guest"
         table_number = str(payload.get("table_number") or "").strip()[:40] or "Walk-in"
-        guest_id = None
     else:
         if not raw_room_id.isdigit():
             raise HTTPException(422, "Choose the room for this KOT, or switch to Walk-in.")
@@ -4880,6 +5658,10 @@ async def mobile_kot_save(request: Request, db: Session = Depends(get_db)):
                 user_id=user.id,
                 kot_id=kot.id,
             ))
+        db.flush()
+        linked_invoice = _invoice_linked_to_stay(db, stay)
+        if linked_invoice is not None:
+            _sync_stay_charges_to_invoice(db, stay, linked_invoice)
         _audit(
             db, user, "kot.create_room", "kot", kot.kot_number,
             f"Room {room.number} · {len(items)} items · {total:.2f} posted to folio",
@@ -5138,6 +5920,19 @@ def kot_print(request: Request, kot_id: int, db: Session = Depends(get_db)):
     })
 
 
+def _invoice_has_active_stays(db: Session, invoice: Invoice) -> bool:
+    """Keep an active room stay attached to a usable draft/issued folio."""
+    active_by_stay = db.scalar(select(Stay.id).where(
+        Stay.status == "checked_in", Stay.id == invoice.stay_id,
+    ).limit(1)) if invoice.stay_id is not None else None
+    if active_by_stay is not None:
+        return True
+    return db.scalar(select(Stay.id).where(
+        Stay.status == "checked_in",
+        Stay.invoice_number == invoice.invoice_number,
+    ).limit(1)) is not None
+
+
 @app.post("/billing/invoices/{invoice_id}/delete-draft")
 async def delete_invoice_draft(
     request: Request, invoice_id: int, csrf_token: str = Form(""),
@@ -5151,6 +5946,11 @@ async def delete_invoice_draft(
     if invoice is None or invoice.status != "draft":
         raise HTTPException(404, "Draft receipt not found.")
     _draft_access(invoice, user)
+    if _invoice_has_active_stays(db, invoice):
+        raise HTTPException(
+            409,
+            "This draft is linked to an active checked-in stay. Complete checkout or move the stay to another folio before deleting it.",
+        )
     number = invoice.invoice_number
     db.delete(invoice)
     _audit(db, user, "invoice.delete_draft", "invoice", number, "Draft discarded.")
@@ -5170,6 +5970,11 @@ async def void_invoice(
     invoice = db.get(Invoice, invoice_id)
     if invoice is None or invoice.status in {"draft", "void"}:
         raise HTTPException(404, "Issued receipt not found.")
+    if _invoice_has_active_stays(db, invoice):
+        raise HTTPException(
+            409,
+            "This receipt is linked to an active checked-in stay. Complete checkout before voiding the receipt.",
+        )
     if db.scalar(select(func.count(Payment.id)).where(Payment.invoice_id == invoice.id)):
         raise HTTPException(
             409,
@@ -5331,10 +6136,11 @@ def invoice_receipt_pdf(
 def collect_modal(request: Request, invoice_id: int, db: Session = Depends(get_db)):
     user_or_redirect(request, db)
     invoice = db.scalar(select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room)).where(Invoice.id == invoice_id))
-    if not invoice or invoice.status not in {"issued", "paid"} or invoice.balance <= 0:
+    if not invoice or invoice.status not in {"issued", "partial", "paid"} or invoice.balance <= 0:
         return HTMLResponse('<div class="fixed inset-0 z-50 grid place-items-center" style="background:rgba(27,58,42,.45);padding:1rem"><div class="rounded-2xl p-6 max-w-sm w-full text-center" style="background:var(--color-surface,#fff);box-shadow:0 24px 60px rgba(27,58,42,.25)"><p class="font-bold mb-2" style="color:var(--color-primary,#2E7D3E)">Receipt Settled</p><p class="text-sm mb-4" style="color:#6B6B60">This receipt has no outstanding balance.</p><button onclick="this.closest(\'.fixed\').remove()" class="rounded-lg border-0 px-4 py-2 text-sm font-bold" style="background:var(--color-primary,#1B3A2A);color:#F7F1DE;cursor:pointer">Close</button></div></div>', status_code=200)
     return render(request, "partials/payment_modal.html", db, {
         "invoice": invoice, "methods": _payment_methods(db),
+        "idempotency_key": secrets.token_urlsafe(32),
     }, 200)
 
 
@@ -5345,12 +6151,12 @@ def collect_invoice(
 ):
     user = user_or_redirect(request, db)
     check_csrf(request, csrf_token)
-    invoice = db.scalar(select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room)).where(Invoice.id == invoice_id))
+    invoice = db.scalar(select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room)).where(Invoice.id == invoice_id).with_for_update())
     if not invoice:
         raise HTTPException(404, "Receipt not found.")
     if idempotency_key and db.scalar(select(Payment).where(Payment.idempotency_key == idempotency_key)):
         return RedirectResponse(toast_url("/payments", "Payment was already recorded.", "info"), status_code=303)
-    if invoice.status not in {"issued", "paid"}:
+    if invoice.status not in {"issued", "partial", "paid"}:
         raise HTTPException(409, "Only issued receipts can receive payments.")
     if invoice.balance <= 0:
         raise HTTPException(409, "This receipt has no outstanding balance.")
@@ -5358,7 +6164,10 @@ def collect_invoice(
         raise HTTPException(422, "Choose a valid payment method.")
     try:
         value = Decimal(amount)
-        key = (idempotency_key or f"payment:invoice:{invoice.id}:{amount}:{method}").strip()[:100]
+        # Never derive this key from amount/method: two legitimate instalments can
+        # have the same value. Forms supply a per-submit random key; older
+        # clients get a fresh key rather than a permanent amount-based key.
+        key = (idempotency_key or secrets.token_urlsafe(32)).strip()[:100]
         collect_payment(db, invoice, value, method, user.username, user.id, key)
         _audit(db, user, "payment.receive", "invoice", invoice.invoice_number,
                f"{value:.2f} received by {method}")
@@ -5372,19 +6181,27 @@ def collect_invoice(
                 "HX-Redirect": toast_url("/payments", "Payment recorded successfully.", "success"),
             })
         return RedirectResponse(toast_url("/payments", "Payment recorded successfully.", "success"), status_code=303)
+    except IntegrityError:
+        db.rollback()
+        # The unique index is the final guard when simultaneous retries race
+        # the initial lookup above.
+        if idempotency_key and db.scalar(select(Payment).where(Payment.idempotency_key == idempotency_key)):
+            return RedirectResponse(toast_url("/payments", "Payment was already recorded.", "info"), status_code=303)
+        raise HTTPException(409, "The payment changed while saving. Please refresh the receipt and try again.")
     except (InvalidOperation, ValueError) as exc:
         db.rollback()
         invoice = db.scalar(select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room)).where(Invoice.id == invoice_id))
         return render(request, "partials/payment_modal.html", db, {
             "invoice": invoice, "methods": _payment_methods(db), "error": str(exc),
             "amount_val": amount, "method_val": method,
+            "idempotency_key": secrets.token_urlsafe(32),
         }, status_code=200)
     except Exception:
         db.rollback()
         _log.exception("Payment collection failed for receipt %s", invoice_id)
         if request.headers.get("HX-Request") == "true":
             return Response(
-                f'<div role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">The payment could not be recorded. Please try again.</div>',
+                '<div role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">The payment could not be recorded. Please try again.</div>',
                 status_code=200,
                 headers={"HX-Trigger": json.dumps({"showToast": toast_event("The payment could not be recorded. Please try again.", "error")})},
             )
@@ -5499,6 +6316,7 @@ def payment_action_modal(request: Request, action: str, db: Session = Depends(ge
         "action": action,
         "methods": _payment_methods(db),
         "reasons": REFUND_REASONS if action == "refund" else ADJUSTMENT_REASONS,
+        "idempotency_key": secrets.token_urlsafe(32),
     })
 
 
@@ -5519,6 +6337,17 @@ async def payment_action(request: Request, action: str, db: Session = Depends(ge
     reason = str(form.get("reason", "")).strip()
     selected_reason = reason
     reason_note = str(form.get("reason_note", "")).strip()
+    idempotency_key = str(form.get("idempotency_key", "")).strip()[:100]
+    if idempotency_key and db.scalar(select(Refund.id).where(Refund.idempotency_key == idempotency_key)):
+        if request.headers.get("HX-Request") == "true":
+            return Response(status_code=204, headers={
+                "HX-Trigger": json.dumps({
+                    "payment-saved": {},
+                    "showToast": toast_event("This ledger action was already recorded.", "info"),
+                }),
+                "HX-Redirect": toast_url("/payments", "This ledger action was already recorded.", "info"),
+            })
+        return RedirectResponse(toast_url("/payments", "This ledger action was already recorded.", "info"), status_code=303)
     try:
         try:
             raw_amount = Decimal(amount_text)
@@ -5544,8 +6373,8 @@ async def payment_action(request: Request, action: str, db: Session = Depends(ge
             raise ValueError("Reason must be 1,000 characters or fewer.")
         invoice_row = db.scalar(select(Invoice).where(
             Invoice.invoice_number == invoice_number,
-            Invoice.status.in_(("issued", "paid")),
-        ))
+            Invoice.status.in_(("issued", "partial", "paid")),
+        ).with_for_update())
         if invoice_row is None:
             raise ValueError("The receipt was not found or is not eligible for ledger changes.")
         if action == "refund":
@@ -5570,7 +6399,11 @@ async def payment_action(request: Request, action: str, db: Session = Depends(ge
             invoice_row.balance = new_balance
             ledger_method = "Adjustment"
             audit_action = "payment.adjustment"
-        invoice_row.status = "paid" if invoice_row.balance == 0 else "issued"
+        invoice_row.status = (
+            "paid" if invoice_row.balance == 0
+            else "partial" if invoice_row.paid_amount > 0
+            else "issued"
+        )
         now = local_now()
         db.add(Refund(
             invoice_id=invoice_row.id, invoice_number=invoice_row.invoice_number,
@@ -5579,6 +6412,7 @@ async def payment_action(request: Request, action: str, db: Session = Depends(ge
             business_date=now.date().isoformat(),
             created_at=now.astimezone(timezone.utc).replace(tzinfo=None),
             user_id=user.id,
+            idempotency_key=idempotency_key or None,
         ))
         _audit(db, user, audit_action, "invoice", invoice_row.invoice_number,
                f"{amount:.2f} {action}: {reason}")
@@ -5599,13 +6433,27 @@ async def payment_action(request: Request, action: str, db: Session = Depends(ge
             "error": str(exc), "invoice_number_val": invoice_number,
             "amount_val": amount_text, "method_val": method,
             "reason_val": selected_reason, "reason_note_val": reason_note,
+            "idempotency_key": idempotency_key or secrets.token_urlsafe(32),
         }, status_code=200)
+    except IntegrityError as exc:
+        db.rollback()
+        if idempotency_key and db.scalar(select(Refund.id).where(Refund.idempotency_key == idempotency_key)):
+            if request.headers.get("HX-Request") == "true":
+                return Response(status_code=204, headers={
+                    "HX-Trigger": json.dumps({
+                        "payment-saved": {},
+                        "showToast": toast_event("This ledger action was already recorded.", "info"),
+                    }),
+                    "HX-Redirect": toast_url("/payments", "This ledger action was already recorded.", "info"),
+                })
+            return RedirectResponse(toast_url("/payments", "This ledger action was already recorded.", "info"), status_code=303)
+        raise HTTPException(409, "The ledger changed while saving. Refresh and try again.") from exc
     except Exception:
         db.rollback()
         _log.exception("Ledger payment action failed for receipt %s", invoice_number)
         if request.headers.get("HX-Request") == "true":
             return Response(
-                f'<div role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">The transaction could not be completed. Please try again.</div>',
+                '<div role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm font-semibold text-red-700">The transaction could not be completed. Please try again.</div>',
                 status_code=200,
                 headers={"HX-Trigger": json.dumps({"showToast": toast_event("The transaction could not be completed. Please try again.", "error")})},
             )
@@ -5858,9 +6706,10 @@ def reports_export_excel(
     )
     workbook = Workbook()
     sheet = workbook.active
+    if sheet is None:
+        raise HTTPException(500, "Could not create the report worksheet.")
     sheet.title = report_data["title"][:31] or "Report"
 
-    title_font = Font(bold=True, size=13)
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill(start_color="1B3A2A", end_color="1B3A2A", fill_type="solid")
     total_font = Font(bold=True)
@@ -5898,7 +6747,6 @@ def reports_export_excel(
             values.append(value)
         sheet.append(values)
 
-    last_data_row = sheet.max_row
     total_values = []
     for index, (key, _label) in enumerate(report_data["columns"], start=1):
         value = report_data["totals"].get(key)
@@ -6149,9 +6997,12 @@ def analysis_page(
 
 def _calendar_bins(db: Session, range_start_iso: str, range_end_iso: str, month_start: date, month_end: date) -> dict:
     """Per-business-day totals for a calendar range (covers adjacent days)."""
-    empty_value = {"invoices": 0, "sales": 0.0, "payments": 0.0, "payment_count": 0,
-                   "checkins": 0, "checkouts": 0, "bookings": 0, "orders": 0, "guests": 0,
-                   "rooms": 0}
+    empty_value = {
+        "invoices": 0, "sales": 0.0, "payments": 0.0, "payment_count": 0,
+        "checkins": 0, "checkouts": 0, "bookings": 0, "orders": 0, "guests": 0,
+        "rooms": 0, "grocery": 0.0, "salary": 0.0, "other_expenses": 0.0,
+        "expenses": 0.0, "grocery_count": 0, "salary_count": 0, "expense_count": 0,
+    }
     bins = {}
     cur = month_start
     while cur <= month_end:
@@ -6175,6 +7026,41 @@ def _calendar_bins(db: Session, range_start_iso: str, range_end_iso: str, month_
         if day_iso in bins:
             bins[day_iso]["payments"] = float(total)
             bins[day_iso]["payment_count"] = int(count)
+    # Include older ledger rows that predate business_date population.
+    legacy_start_dt = business_window(month_start)[0]
+    legacy_end_dt = business_window(month_end + timedelta(days=1))[0]
+    for payment in db.scalars(select(Payment).where(
+        Payment.business_date == "", Payment.paid_at >= legacy_start_dt,
+        Payment.paid_at < legacy_end_dt,
+    )).all():
+        day_iso = _business_date(payment.paid_at).isoformat() if payment.paid_at else ""
+        if day_iso in bins:
+            bins[day_iso]["payments"] = round(
+                bins[day_iso]["payments"] + float(payment.amount or 0), 2,
+            )
+            bins[day_iso]["payment_count"] += 1
+    # Include all three expense sources used by the accounting sheet. Grocery
+    # and salary rows live in their own tables, separate from manual expenses.
+    for model, amount_key, count_key in (
+        (models.GroceryEntry, "grocery", "grocery_count"),
+        (models.SalaryEntry, "salary", "salary_count"),
+        (models.Expense, "other_expenses", "expense_count"),
+    ):
+        for day_iso, count, total in db.execute(
+            select(model.business_date, func.count(model.id),
+                   func.coalesce(func.sum(model.amount), 0.0))
+            .where(model.business_date >= range_start_iso,
+                   model.business_date <= range_end_iso)
+            .group_by(model.business_date)
+        ).all():
+            if day_iso in bins:
+                bins[day_iso][amount_key] = float(total or 0)
+                bins[day_iso][count_key] = int(count)
+    for values in bins.values():
+        values["expenses"] = round(
+            values["grocery"] + values["salary"] + values["other_expenses"], 2,
+        )
+
     for day_iso, count in db.execute(
         select(Reservation.business_date, func.count(Reservation.id))
         .where(Reservation.business_date >= range_start_iso, Reservation.business_date <= range_end_iso)
@@ -6297,8 +7183,13 @@ def calendar_page(
         .where(Invoice.bill_date == day_iso, Invoice.status != "void")
         .order_by(Invoice.issue_date, Invoice.id)
     ).all()
+    selected_start_dt, selected_end_dt = business_window(selected)
     day_payments = db.scalars(
-        select(Payment).where(Payment.business_date == day_iso).order_by(Payment.paid_at, Payment.id)
+        select(Payment).where(or_(
+            Payment.business_date == day_iso,
+            and_(Payment.business_date == "", Payment.paid_at >= selected_start_dt,
+                 Payment.paid_at < selected_end_dt),
+        )).order_by(Payment.paid_at, Payment.id)
     ).all()
     day_refunds = db.scalars(
         select(Refund).where(Refund.business_date == day_iso).order_by(Refund.refunded_at)
@@ -6321,7 +7212,7 @@ def calendar_page(
         select(Order).options(selectinload(Order.items))
         .where(Order.business_date == day_iso).order_by(Order.created_at, Order.id)
     ).all()
-    start_d, end_d = business_window(selected)
+    start_d, end_d = selected_start_dt, selected_end_dt
     day_guests = db.scalars(
         select(Guest).where(Guest.created_at >= start_d, Guest.created_at < end_d)
     ).all()
@@ -6329,6 +7220,22 @@ def calendar_page(
         select(func.count(RoomCharge.id), func.coalesce(func.sum(RoomCharge.amount), 0.0))
         .where(RoomCharge.charge_date == day_iso)
     ).one()
+    day_groceries = db.scalars(
+        select(models.GroceryEntry).where(models.GroceryEntry.business_date == day_iso)
+        .order_by(models.GroceryEntry.id)
+    ).all()
+    day_salaries = db.scalars(
+        select(models.SalaryEntry).where(models.SalaryEntry.business_date == day_iso)
+        .order_by(models.SalaryEntry.id)
+    ).all()
+    day_expenses = db.scalars(
+        select(models.Expense).options(selectinload(models.Expense.category))
+        .where(models.Expense.business_date == day_iso).order_by(models.Expense.id)
+    ).all()
+    day_grocery_total = sum((float(row.amount or 0) for row in day_groceries), 0.0)
+    day_salary_total = sum((float(row.amount or 0) for row in day_salaries), 0.0)
+    day_other_expense_total = sum((float(row.amount or 0) for row in day_expenses), 0.0)
+    day_expense_total = round(day_grocery_total + day_salary_total + day_other_expense_total, 2)
 
     prev_month = (month_date - timedelta(days=1)).replace(day=1)
     today_iso = local_now().date().isoformat()
@@ -6343,6 +7250,10 @@ def calendar_page(
         "day_checkouts": day_checkouts, "day_reservations": day_reservations,
         "day_orders": day_orders, "day_guests": day_guests,
         "day_charges_count": int(day_charges[0]), "day_charges_total": float(day_charges[1]),
+        "day_groceries": day_groceries, "day_salaries": day_salaries,
+        "day_expenses": day_expenses, "day_grocery_total": day_grocery_total,
+        "day_salary_total": day_salary_total, "day_other_expense_total": day_other_expense_total,
+        "day_expense_total": day_expense_total,
         "day_sales": sum(float(inv.total) for inv in day_invoices),
         "day_collected": sum(float(p.amount) for p in day_payments),
     })
@@ -6359,9 +7270,12 @@ def bins_to_grid(month_date: date, bins: dict) -> list[list[dict]]:
     grid_end = month_last + timedelta(days=6 - month_last.weekday())
     rows = []
     cur = grid_start
-    empty = {"invoices": 0, "sales": 0.0, "payments": 0.0, "payment_count": 0,
-             "checkins": 0, "checkouts": 0, "bookings": 0, "orders": 0, "guests": 0,
-             "rooms": 0}
+    empty = {
+        "invoices": 0, "sales": 0.0, "payments": 0.0, "payment_count": 0,
+        "checkins": 0, "checkouts": 0, "bookings": 0, "orders": 0, "guests": 0,
+        "rooms": 0, "grocery": 0.0, "salary": 0.0, "other_expenses": 0.0,
+        "expenses": 0.0, "grocery_count": 0, "salary_count": 0, "expense_count": 0,
+    }
     while cur <= grid_end:
         week_row = []
         for _ in range(7):
@@ -7179,7 +8093,7 @@ def _staff_tracking_data(db: Session, start_dt: datetime, end_dt: datetime) -> d
         if bucket is None or invoice.status == "draft":
             continue
         bucket["invoice_rows"].append(invoice)
-        if invoice.status in {"issued", "paid"}:
+        if invoice.status in {"issued", "partial", "paid"}:
             bucket["sales"] += Decimal(str(invoice.total or 0))
             bucket["discount"] += (
                 Decimal(str(invoice.discount_amount or 0))
@@ -7702,7 +8616,7 @@ async def _get_website_admin_token():
                     data = resp.json()
                     _WEBSITE_ADMIN_TOKEN = data.get("token")
                     return _WEBSITE_ADMIN_TOKEN
-        except Exception as e:
+        except Exception:
             _log.exception("Failed to login to website admin")
         return None
 
@@ -7785,7 +8699,7 @@ async def website_admin_proxy(request: Request, path: str = "", db: Session = De
                     continue
                 response_headers[k] = v
             return Response(content=resp.content, status_code=resp.status_code, headers=response_headers, media_type=resp.headers.get('content-type'))
-        except Exception as e:
+        except Exception:
             _log.exception("Proxy error")
             raise HTTPException(status_code=502, detail="Proxy error")
 
@@ -7916,7 +8830,7 @@ def income_expenses_page(request: Request, db: Session = Depends(get_db)):
         {
             "description": income_labels.get(name, name),
             "amount": income_service.num(report["income"]["by_category"].get(name, 0.0)),
-            "remarks": "Issued invoice lines",
+            "remarks": "Allocated from posted payments",
         }
         for name in income_service.INCOME_CATEGORIES
         if name != "Final / Grand Total"
@@ -7953,6 +8867,7 @@ def income_expenses_page(request: Request, db: Session = Depends(get_db)):
             "profit_loss": float(totals.get("profit_loss") or 0),
         })
 
+    payment_methods_setting = db.get(HotelSetting, "payment_methods")
     return render(request, "income_expenses.html", db, {
         "active_page": "income-expenses",
         "header_title": "Income & Expenses",
@@ -7975,8 +8890,7 @@ def income_expenses_page(request: Request, db: Session = Depends(get_db)):
         "income_table_rows": income_table_rows,
         "payment_methods": tuple(
             part.strip() for part in (
-                db.get(HotelSetting, "payment_methods").value
-                if db.get(HotelSetting, "payment_methods") else ""
+                (payment_methods_setting.value if payment_methods_setting else "")
             ).split(",") if part.strip()
         ) or income_service.PAYMENT_METHODS,
     })
@@ -8104,7 +9018,7 @@ async def income_expenses_categories(request: Request, db: Session = Depends(get
         raise HTTPException(403, "Only administrators can manage expense categories.")
     form = await request.form()
     check_csrf(request, str(form.get("csrf_token", "")))
-    action = (form.get("action") or "add").strip()
+    action = str(form.get("action") or "add").strip()
     business_date = income_service.parse_day(
         str(form.get("business_date") or ""), local_now().date().isoformat()
     )

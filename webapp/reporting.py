@@ -112,7 +112,7 @@ FORMULAS = {
     "growth": "Period change = (current value − prior value) ÷ prior value × 100.",
 }
 
-_ISSUED = ("issued", "paid")
+_ISSUED = ("issued", "partial", "paid")
 _MONEY_FIELDS = (
     "gross_sales", "net_sales", "discount", "tax", "service_charge",
     "collected", "outstanding", "room_revenue",

@@ -94,6 +94,7 @@ class Reservation(Base):
     notes: Mapped[str] = mapped_column(Text, default="")
     cancel_reason: Mapped[str] = mapped_column(Text, default="")
     idempotency_key: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True, index=True)
+    booking_group_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     deposit_status: Mapped[str] = mapped_column(String(30), default="unapplied")
     pre_checkin_room_status: Mapped[str] = mapped_column(String(30), default="available")
     pre_checkin_housekeeping_status: Mapped[str] = mapped_column(String(30), default="clean")
@@ -116,6 +117,7 @@ class Stay(Base):
     reservation_id: Mapped[int | None] = mapped_column(ForeignKey("reservations.id"), nullable=True)
     room_number: Mapped[str] = mapped_column(String(20), default="")
     invoice_number: Mapped[str] = mapped_column(String(40), default="")
+    checkout_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
     guest_name: Mapped[str] = mapped_column(String(160), default="")
     guest_phone: Mapped[str] = mapped_column(String(40), default="")
     guest_email: Mapped[str] = mapped_column(String(180), default="")
@@ -183,6 +185,7 @@ class Invoice(Base):
     bill_type: Mapped[str] = mapped_column(String(30), default="tax")
     copy_label: Mapped[str] = mapped_column(String(80), default="")
     checkout_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
+    submission_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     guest: Mapped[Guest] = relationship(back_populates="invoices")
     stay: Mapped[Stay | None] = relationship(back_populates="invoices")
@@ -220,6 +223,9 @@ class InvoiceItem(Base):
     added_by = relationship("User")
     kot_id: Mapped[int | None] = mapped_column(
         ForeignKey("kots.id", ondelete="SET NULL"), nullable=True, index=True,
+    )
+    room_charge_id: Mapped[int | None] = mapped_column(
+        ForeignKey("room_charges.id", ondelete="SET NULL"), nullable=True, unique=True, index=True,
     )
     kot: Mapped["Kot | None"] = relationship(back_populates="items_rows")
 
@@ -341,6 +347,7 @@ class Refund(Base):
     business_date: Mapped[str] = mapped_column(String(20), default="")
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
 
 
 class RoomCharge(Base):
@@ -360,6 +367,7 @@ class RoomCharge(Base):
     kot_id: Mapped[int | None] = mapped_column(
         ForeignKey("kots.id", ondelete="SET NULL"), nullable=True, index=True,
     )
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
 
 
 class Order(Base):

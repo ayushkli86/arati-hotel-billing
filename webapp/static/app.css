@@ -145,6 +145,7 @@ body { font-feature-settings: "cv11", "ss01"; background:var(--color-background)
 .room-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1rem; }
 .room-card { display:flex; flex-direction:column; min-width:0; min-height:272px; border:1px solid var(--border); border-left-width:4px; border-radius:.8rem; background:var(--color-surface); padding:1rem; box-shadow:0 2px 8px rgba(27,58,42,.05); transition:box-shadow .15s,transform .15s; }
 .room-card:hover { box-shadow:0 6px 16px rgba(15,23,42,.08); transform:translateY(-1px); }
+.room-card:has(.row-menu[open]) { position:relative; z-index:40; }
 .room-card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:.5rem; }
 .room-number { color:var(--color-primary); font-size:1.55rem; line-height:1.8rem; font-weight:800; letter-spacing:-.03em; }
 .room-type { margin-top:.1rem; color:var(--color-text-secondary); font-size:.74rem; font-weight:550; }
@@ -326,6 +327,12 @@ i.ph, i[class^="ph-"], i[class*=" ph-"] { transform: none !important; rotate: 0d
 @keyframes toast-out { to { opacity:0; transform:translateY(-.4rem) scale(.98); } }
 @media (max-width:640px) { .toast-stack { left:.75rem; right:.75rem; top:.75rem; width:auto; } }
 @media print { .toast-stack { display:none !important; } }
+
+/* Native Day Book dialogs */
+.modal { width:min(96vw,64rem); max-width:none; max-height:90vh; margin:auto; border:0; padding:0; overflow:visible; background:transparent; color:inherit; }
+.modal::backdrop { background:rgba(15,23,42,.58); backdrop-filter:blur(2px); }
+.modal-panel { width:100%; max-height:88vh; overflow:auto; border:1px solid var(--border); border-radius:1rem; background:var(--color-surface); box-shadow:0 24px 64px rgba(15,23,42,.24); }
+@media(max-width:640px) { .modal { width:calc(100vw - 1rem); max-height:94vh; } .modal-panel { max-height:92vh; border-radius:.8rem; } }
 
 /* Day Book calendar */
 .calendar-wrapper { border:1px solid var(--border); border-radius:1rem; overflow:hidden; background:var(--color-surface); }
@@ -568,3 +575,229 @@ body {
 
 @media(prefers-reduced-motion:reduce) { .menu-card, .menu-card:hover { transition:none; transform:none; } }
 
+
+/* ---- Unified page header rhythm ---- */
+.page-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 1.25rem;
+  row-gap: .65rem;
+  margin: 0 0 1.5rem;
+}
+.page-heading > div:first-child {
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+.page-heading > .flex,
+.page-heading > a,
+.page-heading > span:not(.page-subtitle) {
+  flex: 0 0 auto;
+}
+.page-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem;
+  margin: 0;
+  font-size: clamp(1.45rem, 2.2vw, 1.8rem);
+  line-height: 1.2;
+  letter-spacing: -.035em;
+}
+.page-title .room-icon-chip {
+  display: inline-grid !important;
+  flex: 0 0 2.35rem;
+  place-items: center !important;
+  width: 2.35rem !important;
+  height: 2.35rem !important;
+  margin: 0 .05rem 0 0 !important;
+  border-radius: .75rem;
+  font-size: 1.15rem !important;
+  line-height: 1;
+  vertical-align: middle !important;
+}
+.page-title > i {
+  display: inline-grid;
+  flex: 0 0 2.35rem;
+  width: 2.35rem;
+  height: 2.35rem;
+  place-items: center;
+  border-radius: .75rem;
+  background: rgba(212,192,138,.32);
+  color: #8A6A14;
+  font-size: 1.15rem;
+}
+.page-heading .eyebrow {
+  margin: 0 0 .35rem;
+  line-height: 1.15;
+}
+.page-heading .page-subtitle {
+  max-width: 52rem;
+  margin: .4rem 0 0;
+  font-size: .8rem;
+  line-height: 1.5;
+}
+/* A few older headers place their subtitle beside the title wrapper. Keep it
+   on a deliberate second line instead of letting it float between controls. */
+.page-heading > .page-subtitle {
+  flex: 1 1 100%;
+  margin: -.35rem 0 0;
+}
+@media (max-width: 640px) {
+  .page-heading {
+    align-items: flex-start;
+    column-gap: .75rem;
+    row-gap: .65rem;
+    margin-bottom: 1.1rem;
+  }
+  .page-heading > div:first-child { flex-basis: 100%; }
+  .page-heading > .flex,
+  .page-heading > a,
+  .page-heading > span:not(.page-subtitle) {
+    max-width: 100%;
+  }
+  .page-title { font-size: 1.45rem; }
+  .page-title .room-icon-chip,
+  .page-title > i {
+    flex-basis: 2.1rem;
+    width: 2.1rem !important;
+    height: 2.1rem !important;
+    font-size: 1.05rem !important;
+  }
+}
+.page-heading-actions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: .5rem;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .page-heading-actions { justify-content: flex-start; width: 100%; }
+}
+
+/* ---- Site-wide page layout and section visibility rhythm ---- */
+.page-enter {
+  width: 100%;
+  min-width: 0;
+  padding-inline: clamp(1rem, 2.2vw, 2rem);
+  padding-top: clamp(1.1rem, 2vw, 1.65rem);
+}
+.page-enter > *,
+.page-enter :where(section, article, form, fieldset, .panel, .metric-card, .room-toolbar) {
+  min-width: 0;
+}
+.page-enter :where(.page-heading) {
+  align-items: center;
+  row-gap: .7rem;
+  column-gap: 1.25rem;
+  margin-bottom: 1.25rem;
+}
+.page-enter :where(.page-heading > div:first-child) {
+  min-width: 0;
+}
+.page-enter :where(.page-heading-actions, .page-heading > .flex) {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.page-enter :where(.panel-heading) {
+  min-width: 0;
+  flex-wrap: wrap;
+  row-gap: .55rem;
+}
+.page-enter :where(.panel-title) {
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.page-enter :where(.panel-subtitle, .page-subtitle) {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.page-enter :where(.panel > .grid, .panel > form > .grid, .panel-heading > *) {
+  min-width: 0;
+}
+.page-enter :where(.table-scroll, .overflow-x-auto) {
+  max-width: 100%;
+  overscroll-behavior-inline: contain;
+}
+.page-enter :where(.data-table) {
+  min-width: 40rem;
+}
+.page-enter :where(input, select, textarea, button) {
+  max-width: 100%;
+}
+.page-enter :where(.empty-state) {
+  padding-inline: 1rem;
+}
+.page-enter :where(.metric-card, .mini-metric, .stat-card, .room-summary) {
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 1024px) {
+  .page-enter :where(.panel-heading) {
+    margin-bottom: 1rem;
+  }
+}
+
+@media (max-width: 767px) {
+  .page-enter {
+    padding-inline: .9rem;
+    padding-top: 1rem;
+    padding-bottom: 6rem;
+  }
+  .page-enter :where(.page-heading) {
+    align-items: flex-start;
+    margin-bottom: 1rem;
+  }
+  .page-enter :where(.page-heading > div:first-child) {
+    flex: 1 1 100%;
+  }
+  .page-enter :where(.page-heading-actions) {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .page-enter :where(.panel-heading) {
+    align-items: flex-start;
+  }
+  .page-enter :where(.panel-title) {
+    font-size: .98rem;
+  }
+  .page-enter :where(.data-table) {
+    min-width: 36rem;
+  }
+}
+
+@media (max-width: 479px) {
+  .page-enter {
+    padding-inline: .7rem;
+  }
+  .page-enter :where(.panel) {
+    border-radius: .85rem;
+    padding: .85rem;
+  }
+  .page-enter :where(form .grid.grid-cols-2) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .page-enter :where(.btn-primary, .btn-secondary, .btn-danger) {
+    min-height: 2.55rem;
+  }
+  .page-enter :where(.page-title) {
+    font-size: 1.4rem;
+    line-height: 1.2;
+  }
+}
+
+/* The ledger pages have their own table/form components; keep their section
+   rhythm aligned with the rest of the app without changing ledger behavior. */
+.page-enter :where(.gr-page, .xp-page) {
+  min-width: 0;
+}
+.page-enter :where(.gr-page .page-heading, .xp-page .page-heading) {
+  margin-bottom: 1.25rem;
+}
+.page-enter :where(.gr-page .panel, .xp-page .panel) {
+  min-width: 0;
+}

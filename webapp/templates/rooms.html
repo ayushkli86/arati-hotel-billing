@@ -255,12 +255,6 @@ function roomBoard() {
         this.changeLightboxIndex(dx < 0 ? 1 : -1);
       }
     },
-    openBilling(event, roomId) {
-      // Double-click a room card to open the billing page with that room's
-      // folio (nights + dishes/charges) preloaded.
-      if (event && event.target && event.target.closest('button, a, form, summary, input, select, textarea, label, details')) return;
-      window.location.href = '/billing/create?room_id=' + roomId;
-    },
     refresh() {
       if (!window.htmx) return;
       const filters = encodeURIComponent(this.filters.join(','));

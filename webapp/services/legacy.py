@@ -71,14 +71,17 @@ def collect_payment(
         raise ValueError("Enter a valid payment amount.") from exc
     if idempotency_key and db.query(Payment).filter(Payment.idempotency_key == idempotency_key).first():
         return
-    outstanding = Decimal(str(invoice.balance)).quantize(Decimal("0.01"))
+    outstanding = Decimal(str(invoice.balance or 0)).quantize(Decimal("0.01"))
     if not value.is_finite() or value <= 0 or value > outstanding:
         raise ValueError("Payment must be greater than zero and no more than the outstanding balance.")
-    invoice.paid_amount = Decimal(str(invoice.paid_amount)) + value
-    invoice.balance = outstanding - value
-    if invoice.balance <= 0:
-        invoice.balance = Decimal("0.00")
+    if invoice.status not in {"issued", "partial", "paid"} or outstanding <= 0:
+        raise ValueError("This receipt is not eligible to receive another payment.")
+    invoice.paid_amount = (Decimal(str(invoice.paid_amount or 0)) + value).quantize(Decimal("0.01"))
+    invoice.balance = (outstanding - value).quantize(Decimal("0.01"))
+    if invoice.balance == 0:
         invoice.status = "paid"
+    else:
+        invoice.status = "partial"
     now = datetime.now(timezone.utc)
     db.add(Payment(
         invoice=invoice, amount=value, method=method, received_by=username,

@@ -237,7 +237,7 @@ class DailyCloseScheduler:
 
     def _has_activity(self, db: Session, day: str) -> bool:
         invoices = db.scalar(select(func.count(Invoice.id)).where(
-            Invoice.status.in_(("issued", "paid")), Invoice.bill_date == day
+            Invoice.status.in_(("issued", "partial", "paid")), Invoice.bill_date == day
         )) or 0
         payments = db.scalar(select(func.count(Payment.id)).where(
             Payment.business_date == day

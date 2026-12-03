@@ -7,13 +7,13 @@ receipts therefore cannot inflate Dashboard, Day Book, or Income reports.
 
 from __future__ import annotations
 
-import json
 import re
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, ROUND_HALF_UP
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from .models import CatalogItem, Invoice, InvoiceItem, Payment, Refund
@@ -23,6 +23,7 @@ PAYMENT_METHODS = ("Cash", "Card", "Bank Transfer", "Digital Wallet", "Other")
 ISSUED_STATUSES = ("issued", "paid", "partial")
 CENT = Decimal("0.01")
 ZERO = Decimal("0.00")
+BUSINESS_TZ = ZoneInfo("Asia/Kathmandu")
 
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DEMO_ROOM_NUMBER = re.compile(r"^[A-Za-z][0-9a-fA-F]{6}$")
@@ -141,6 +142,58 @@ def _details_row(**kwargs) -> dict:
     return row
 
 
+def _invoice_category_weights(invoice: Invoice) -> dict[str, Decimal]:
+    """Return category shares of the invoice's collectible total.
+
+    Collections are recognised on the date money is received, not the invoice
+    date. Allocate each collection across the original invoice lines so that
+    partial payments still appear under Room/Food/Drinks revenue.
+    """
+    items = [line for line in invoice.items if dec(line.quantity) * dec(line.rate) > ZERO]
+    gross = sum((dec(line.quantity) * dec(line.rate) for line in items), ZERO)
+    line_discount = sum((dec(line.discount_amount) for line in items), ZERO)
+    invoice_discount = max(ZERO, dec(invoice.discount_amount))
+    item_discount = max(ZERO, dec(invoice.item_discount))
+    line_net_total = max(ZERO, gross - line_discount)
+    invoice_net = max(ZERO, dec(invoice.net_subtotal))
+    denominator = invoice_net if invoice_net > ZERO else line_net_total
+    weights = {name: ZERO for name in INCOME_CATEGORIES}
+    if denominator <= ZERO:
+        return weights
+    for line in items:
+        line_gross = dec(line.quantity) * dec(line.rate)
+        own_discount = min(max(ZERO, dec(line.discount_amount)), line_gross)
+        line_net = max(ZERO, line_gross - own_discount)
+        share = line_net / denominator
+        net = max(ZERO, line_gross - own_discount
+                  - cents(invoice_discount * share) - cents(item_discount * share))
+        weights[classify(line)] += net
+    total = sum((weights[name] for name in INCOME_CATEGORIES if name != "Final / Grand Total"), ZERO)
+    if total <= ZERO:
+        return {name: ZERO for name in INCOME_CATEGORIES}
+    weights["Final / Grand Total"] = total
+    return weights
+
+
+def _allocate_payment_by_category(amount: Decimal, weights: dict[str, Decimal]) -> dict[str, Decimal]:
+    """Allocate a signed payment exactly to cents without losing rounding cents."""
+    categories = ("Room Revenue", "Fooding", "Drinks")
+    weight_total = sum((weights.get(name, ZERO) for name in categories), ZERO)
+    allocated = {name: ZERO for name in INCOME_CATEGORIES}
+    if weight_total <= ZERO:
+        return allocated
+    remaining = cents(amount)
+    active = [name for name in categories if weights.get(name, ZERO) > ZERO]
+    for name in active[:-1]:
+        share = cents(amount * weights[name] / weight_total)
+        allocated[name] = share
+        remaining -= share
+    if active:
+        allocated[active[-1]] = remaining
+    allocated["Final / Grand Total"] = cents(amount)
+    return allocated
+
+
 def build_income(db: Session, start: str, end: str) -> dict:
     totals = {
         "gross_income": ZERO,
@@ -234,16 +287,34 @@ def build_income(db: Session, start: str, end: str) -> dict:
         values["grand_total"] = ZERO
         values["collected"] = ZERO
 
+    # New rows carry the local business date. For older ledger rows that left
+    # it blank, derive the Kathmandu business date from their UTC paid_at.
+    start_day = date.fromisoformat(start)
+    end_day = date.fromisoformat(end) + timedelta(days=1)
+    fallback_start = datetime.combine(start_day, time.min, BUSINESS_TZ).astimezone(timezone.utc).replace(tzinfo=None)
+    fallback_end = datetime.combine(end_day, time.min, BUSINESS_TZ).astimezone(timezone.utc).replace(tzinfo=None)
     payments = list(db.scalars(
-        select(Payment).options(selectinload(Payment.invoice)).where(
-            Payment.business_date.between(start, end),
+        select(Payment).options(
+            selectinload(Payment.invoice).selectinload(Invoice.items).selectinload(InvoiceItem.catalog_item)
+        ).where(
+            or_(
+                Payment.business_date.between(start, end),
+                and_(Payment.business_date == "", Payment.paid_at >= fallback_start,
+                     Payment.paid_at < fallback_end),
+            ),
             Payment.entry_type.in_(("payment", "reversal")),
-        ).order_by(Payment.business_date, Payment.id)
+        ).order_by(Payment.business_date, Payment.paid_at, Payment.id)
     ))
     for payment in payments:
-        if payment.invoice is not None and payment.invoice.is_draft:
+        if payment.invoice is not None and (payment.invoice.is_draft or is_demo_invoice(payment.invoice)):
             continue
         amount = cents(dec(payment.amount))
+        if payment.invoice is not None:
+            category_amounts = _allocate_payment_by_category(
+                amount, _invoice_category_weights(payment.invoice),
+            )
+            for category_name, category_amount in category_amounts.items():
+                by_category[category_name] += category_amount
         method = payment.method or "Cash"
         by_method[method] += amount
         totals["collected"] += amount
@@ -251,7 +322,10 @@ def build_income(db: Session, start: str, end: str) -> dict:
             totals["gross_income"] += amount
         totals["net_income"] += amount
         totals["grand_total"] += amount
-        key = payment.business_date or start
+        key = payment.business_date or (
+            payment.paid_at.replace(tzinfo=timezone.utc).astimezone(BUSINESS_TZ).date().isoformat()
+            if payment.paid_at else start
+        )
         by_date[key]["gross_income"] += max(ZERO, amount)
         by_date[key]["net_income"] += amount
         by_date[key]["collected"] += amount
@@ -279,6 +353,17 @@ def build_income(db: Session, start: str, end: str) -> dict:
             Refund.kind == "refund",
         ).order_by(Refund.business_date, Refund.id)
     ))
+    refund_invoice_ids = {refund.invoice_id for refund in refunds if refund.invoice_id is not None}
+    refund_invoices = {}
+    if refund_invoice_ids:
+        refund_invoices = {
+            invoice.id: invoice for invoice in db.scalars(
+                select(Invoice).options(
+                    selectinload(Invoice.items).selectinload(InvoiceItem.catalog_item),
+                    selectinload(Invoice.room),
+                ).where(Invoice.id.in_(refund_invoice_ids))
+            )
+        }
     for refund in refunds:
         amount = max(ZERO, dec(refund.amount))
         key = refund.business_date or start
@@ -286,6 +371,13 @@ def build_income(db: Session, start: str, end: str) -> dict:
         by_date[key]["refunds"] += amount
         by_date[key]["net_income"] -= amount
         totals["net_income"] -= amount
+        refund_invoice = refund_invoices.get(refund.invoice_id)
+        if refund_invoice is not None:
+            category_amounts = _allocate_payment_by_category(
+                -amount, _invoice_category_weights(refund_invoice),
+            )
+            for category_name, category_amount in category_amounts.items():
+                by_category[category_name] += category_amount
         details.append(_details_row(
             kind="Refund",
             business_date=key,
@@ -314,24 +406,3 @@ def build_income(db: Session, start: str, end: str) -> dict:
         },
         "details": details,
     }
-
-
-def empty_income() -> dict:
-    return {
-        "gross_income": 0.0,
-        "discounts": 0.0,
-        "refunds": 0.0,
-        "net_income": 0.0,
-        "collected": 0.0,
-        "grand_total": 0.0,
-        "outstanding": 0.0,
-        "invoice_count": 0,
-        "by_category": {name: 0.0 for name in INCOME_CATEGORIES},
-        "by_method": {},
-        "by_date": {},
-        "details": [],
-    }
-
-
-def snapshot_json(report: dict) -> str:
-    return json.dumps(report, sort_keys=True)

@@ -47,7 +47,7 @@
 
     <article class="panel min-w-0">
       <div class="panel-heading"><div><h2 class="panel-title"><i class="ph ph-bed" style="font-size:1.05rem;margin-right:.45rem;vertical-align:-.18em;color:#8A6A14;"></i>Room performance</h2><p class="panel-subtitle">{{ room_performance.capacity_status }}</p></div></div>
-      <div class="grid grid-cols-3 gap-4">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-4">
         <div class="rounded-lg bg-slate-50 p-3"><p class="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500"><i class="ph ph-warehouse" style="font-size:.75rem;"></i>Occupancy</p><p class="mt-1 text-lg font-bold text-slate-900">{% if room_performance.occupancy_rate is not none %}{{ room_performance.occupancy_rate }}%{% else %}—{% endif %}</p></div>
         <div class="rounded-lg bg-slate-50 p-3"><p class="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500"><i class="ph ph-tag" style="font-size:.75rem;"></i>ADR</p><p class="mt-1 text-sm font-bold text-slate-900">{% if room_performance.adr is not none %}{{ money(room_performance.adr) }}{% else %}—{% endif %}</p></div>
         <div class="rounded-lg bg-slate-50 p-3"><p class="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-slate-500"><i class="ph ph-currency-circle-dollar" style="font-size:.75rem;"></i>RevPAR</p><p class="mt-1 text-sm font-bold text-slate-900">{% if room_performance.revpar is not none %}{{ money(room_performance.revpar) }}{% else %}—{% endif %}</p></div>
