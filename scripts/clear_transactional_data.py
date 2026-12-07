@@ -23,13 +23,15 @@ BACKUP_DIR = ROOT / "backups"
 KEEP_TABLES = ("users", "rooms", "catalog_items", "menu_items", "hotel_settings")
 
 DELETE_ORDER = (
+    "future_payments",
     "refunds",
     "payments",
     "invoice_items",
-    "kots",
+    "kot_orders",
     "room_charges",
     "order_items",
     "orders",
+    "kots",
     "invoices",
     "stays",
     "reservations",
@@ -39,6 +41,14 @@ DELETE_ORDER = (
     "audit_log",
     "user_sessions",
     "staff_attendance",
+    "expenses",
+    "grocery_entries",
+    "salary_entries",
+    "manual_incomes",
+    "bank_activities",
+    "accounting_snapshots",
+    "accounting_days",
+    "expense_import_batches",
 )
 
 assert not set(KEEP_TABLES) & set(DELETE_ORDER)
