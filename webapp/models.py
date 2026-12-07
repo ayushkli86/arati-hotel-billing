@@ -106,6 +106,25 @@ class Reservation(Base):
     guest: Mapped[Guest] = relationship()
 
 
+class FuturePayment(Base):
+    """A scheduled reservation payment or an advance already received."""
+    __tablename__ = "future_payments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    reservation_id: Mapped[int] = mapped_column(ForeignKey("reservations.id", ondelete="RESTRICT"), nullable=False, index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    due_date: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="scheduled", index=True)
+    method: Mapped[str] = mapped_column(String(40), default="Cash")
+    payment_id: Mapped[int | None] = mapped_column(ForeignKey("payments.id"), nullable=True, index=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True, nullable=True, index=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    reservation: Mapped[Reservation] = relationship()
+    payment: Mapped["Payment | None"] = relationship()
+
+
 class Stay(Base):
     __tablename__ = "stays"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

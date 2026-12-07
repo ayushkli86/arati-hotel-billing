@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% set active_page = 'future' %}
+{% block title %}Future Bookings & Payments{% endblock %}
+{% block header_title %}Future Bookings & Payments{% endblock %}
+{% block content %}
+<div class="space-y-6">
+  <div class="page-heading">
+    <div>
+      <p class="eyebrow">FRONT OFFICE / FORWARD PLANNING</p>
+      <h1 class="page-title"><span class="room-icon-chip mr-2 inline-grid h-9 w-9 place-items-center align-middle"><i class="ph ph-calendar-check"></i></span>Future Bookings & Payments</h1>
+      <p class="mt-1 text-sm text-slate-500">Plan room bookings after current stays and keep upcoming payment commitments in one place.</p>
+    </div>
+    <a href="/reservations/new" class="btn-secondary"><i class="ph ph-users-three mr-1" aria-hidden="true"></i>Multi-room reservation</a>
+  </div>
+
+  <div class="grid gap-3 sm:grid-cols-3">
+    <div class="panel"><p class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500"><i class="ph ph-calendar-check" aria-hidden="true"></i>Upcoming reservations</p><p class="mt-2 text-2xl font-bold">{{ reservations|length }}</p></div>
+    <div class="panel"><p class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500"><i class="ph ph-calendar-check" aria-hidden="true"></i>Scheduled payments</p><p class="mt-2 text-2xl font-bold">{{ future_payments|selectattr('status','equalto','scheduled')|list|length }}</p></div>
+    <div class="panel"><p class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500"><i class="ph ph-money" aria-hidden="true"></i>Advances received</p><p class="mt-2 text-2xl font-bold">{{ future_payments|selectattr('status','equalto','received')|list|length }}</p></div>
+  </div>
+
+  <section class="panel space-y-4">
+    <div><h2 class="flex items-center gap-2 text-lg font-bold"><i class="ph ph-calendar-check text-blue-600" aria-hidden="true"></i>Upcoming room reservations</h2><p class="text-sm text-slate-500">Rooms may be reserved while occupied, provided the new booking starts after the current guest's expected checkout.</p></div>
+    <div class="table-scroll">
+      <table class="data-table min-w-[1100px]">
+        <thead><tr><th><i class="ph ph-user mr-1" aria-hidden="true"></i>Guest</th><th><i class="ph ph-bed mr-1" aria-hidden="true"></i>Room</th><th><i class="ph ph-calendar-range mr-1" aria-hidden="true"></i>Current / planned stay</th><th><i class="ph ph-currency-inr mr-1" aria-hidden="true"></i>Rate</th><th><i class="ph ph-clipboard-text mr-1" aria-hidden="true"></i>Reservation status</th><th><i class="ph ph-calendar-plus mr-1" aria-hidden="true"></i>Schedule a payment</th><th><i class="ph ph-gear mr-1" aria-hidden="true"></i>Action</th></tr></thead>
+        <tbody>
+          {% for reservation in reservations %}
+          <tr>
+            <td><strong>{{ reservation.guest_name or (reservation.guest.name if reservation.guest else 'Guest') }}</strong><span class="block text-xs text-slate-500">{{ reservation.guest_phone or '' }}</span></td>
+            <td class="font-semibold">{{ reservation.room.number if reservation.room else reservation.room_number }}</td>
+            <td>{{ local_datetime(reservation.check_in, '%d %b %Y %H:%M') }}<span class="block text-xs text-slate-500">to {{ local_datetime(reservation.check_out, '%d %b %Y %H:%M') }}</span></td>
+            <td>{{ money(reservation.nightly_rate) }} / night</td>
+            <td><span class="room-status-badge room-status-{{ 'occupied' if reservation.status == 'checked_in' else 'reserved' }}">{{ reservation.status|replace('_',' ')|title }}</span></td>
+            <td>
+              <form method="post" action="/future/payments" class="grid gap-2 sm:grid-cols-2">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="reservation_id" value="{{ reservation.id }}">
+                <input type="hidden" name="idempotency_key" value="{{ schedule_keys[reservation.id] }}">
+                <label><span class="field-label"><i class="ph ph-currency-inr mr-1" aria-hidden="true"></i>Amount (NPR)</span><input class="form-input" name="amount" type="number" min="0.01" max="9999999999.99" step="0.01" required placeholder="0.00"></label>
+                <label><span class="field-label"><i class="ph ph-calendar mr-1" aria-hidden="true"></i>Due date</span><input class="form-input" name="due_date" type="date" min="{{ today }}" value="{{ today }}" required></label>
+                <label class="sm:col-span-2"><span class="field-label"><i class="ph ph-note-pencil mr-1" aria-hidden="true"></i>Note (optional)</span><input class="form-input" name="note" maxlength="500" placeholder="e.g. remaining room advance"></label>
+                <button class="btn-primary sm:col-span-2"><i class="ph ph-calendar-plus mr-1" aria-hidden="true"></i>Schedule payment</button>
+              </form>
+            </td>
+            <td>
+              {% if reservation.status == 'confirmed' %}
+              <form method="post" action="/future/reservations/{{ reservation.id }}/cancel" onsubmit="return confirm('Cancel this reservation? Unpaid scheduled payments will also be cancelled. Any recorded deposit will follow the hotel cancellation policy, and received advances will remain in the payment ledger without an automatic refund.');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="cancel_reason" value="Cancelled from Future Bookings & Payments">
+                <button type="submit" class="btn-secondary !border-red-200 !text-red-700 hover:!bg-red-50"><i class="ph ph-calendar-x mr-1" aria-hidden="true"></i>Cancel reservation</button>
+              </form>
+              {% else %}
+              <span class="text-xs text-slate-400">Active stay</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="7" class="py-8 text-center text-sm text-slate-500">No upcoming or active reservations. Create a reservation to plan future payments.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel space-y-4">
+    <div><h2 class="flex items-center gap-2 text-lg font-bold"><i class="ph ph-wallet text-emerald-600" aria-hidden="true"></i>Future payments & received advances</h2><p class="text-sm text-slate-500">Scheduled amounts are not cash or revenue. Mark an amount received only after money is actually collected.</p></div>
+    <div class="table-scroll">
+      <table class="data-table min-w-[900px]">
+        <thead><tr><th><i class="ph ph-calendar mr-1" aria-hidden="true"></i>Due date</th><th><i class="ph ph-user mr-1" aria-hidden="true"></i>Guest / room</th><th><i class="ph ph-currency-inr mr-1" aria-hidden="true"></i>Amount</th><th><i class="ph ph-seal-check mr-1" aria-hidden="true"></i>Payment state</th><th><i class="ph ph-credit-card mr-1" aria-hidden="true"></i>Method / ledger reference</th><th><i class="ph ph-gear mr-1" aria-hidden="true"></i>Action</th></tr></thead>
+        <tbody>
+          {% for item in future_payments %}
+          <tr>
+            <td>{{ item.due_date }}{% if item.status == 'scheduled' and item.due_date < today %}<span class="ml-2 inline-flex items-center gap-1 rounded-full bg-red-50 px-2 py-1 text-xs font-bold text-red-700"><i class="ph ph-warning-circle" aria-hidden="true"></i>Overdue</span>{% endif %}</td>
+            <td><strong>{{ item.reservation.guest_name or (item.reservation.guest.name if item.reservation.guest else 'Guest') }}</strong><span class="block text-xs text-slate-500">Room {{ item.reservation.room.number if item.reservation.room else item.reservation.room_number }}</span></td>
+            <td class="font-semibold">{{ money(item.amount) }}</td>
+            <td>
+              {% if item.status == 'received' and item.payment and item.payment.invoice_id %}
+              <span class="room-status-badge room-status-occupied">Advance allocated</span>
+              {% elif item.status == 'received' %}
+              <span class="room-status-badge room-status-occupied">Advance received · unapplied</span>
+              {% else %}
+              <span class="room-status-badge room-status-reserved">Scheduled</span>
+              {% endif %}
+            </td>
+            <td>{% if item.payment %}{{ item.payment.method }} · Payment #{{ item.payment.id }}{% if item.payment.invoice_id %}<span class="block text-xs text-emerald-700">Receipt {{ item.payment.invoice_number }}</span>{% endif %}{% else %}<i class="ph ph-clock mr-1" aria-hidden="true"></i>Awaiting collection{% endif %}</td>
+            <td>
+              {% if item.status == 'scheduled' %}
+              <div class="flex flex-wrap gap-2">
+                <form method="post" action="/future/payments/{{ item.id }}/receive" class="flex flex-wrap items-center gap-2">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <select name="method" class="form-input !w-auto">{% for method in payment_methods %}<option value="{{ method }}">{{ method }}</option>{% endfor %}</select>
+                  <button class="btn-primary"><i class="ph ph-check-circle mr-1" aria-hidden="true"></i>Received</button>
+                </form>
+                <form method="post" action="/future/payments/{{ item.id }}/cancel" onsubmit="return confirm('Cancel this scheduled payment?')">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn-secondary"><i class="ph ph-x-circle mr-1" aria-hidden="true"></i>Cancel</button>
+                </form>
+              </div>
+              {% elif item.payment and item.payment.invoice_id %}
+              <span class="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700"><i class="ph ph-check-circle" aria-hidden="true"></i>Applied to {{ item.payment.invoice_number }}</span>
+              {% else %}
+              {% set eligible_invoices = eligible_invoices_by_guest.get(item.reservation.guest_id, []) | selectattr('balance', 'ge', item.amount) | list %}
+              {% if eligible_invoices %}
+              <form method="post" action="/future/payments/{{ item.id }}/allocate" class="flex flex-wrap items-center gap-2">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <select name="invoice_id" class="form-input !w-auto" required aria-label="Receipt to allocate advance to">
+                  <option value="">Select guest receipt</option>
+                  {% for invoice in eligible_invoices %}
+                  <option value="{{ invoice.id }}">{{ invoice.invoice_number }} · {{ invoice.room_number or (invoice.room.number if invoice.room else '—') }} · Due {{ money(invoice.balance) }}</option>
+                  {% endfor %}
+                </select>
+                <button class="btn-primary"><i class="ph ph-arrow-right-left mr-1" aria-hidden="true"></i>Allocate</button>
+              </form>
+              <p class="mt-1 text-xs text-slate-500">Only receipts for this guest are listed. The full advance must fit the outstanding balance.</p>
+              {% else %}
+              <span class="text-xs text-slate-500">No open receipt for this guest has enough outstanding balance to accept the full advance.</span>
+              {% endif %}
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="6" class="py-8 text-center text-sm text-slate-500">No future payment commitments have been added.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">Allocate an advance only after the guest's receipt has been issued. Allocation links the original payment to that receipt and updates its outstanding balance; it does not create a second cash receipt. The full advance must fit the receipt's remaining balance.</p>
+  </section>
+</div>
+{% endblock %}

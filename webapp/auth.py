@@ -89,8 +89,9 @@ def current_user(request: Request, db: Session) -> User:
             )
         ).scalar_one_or_none()
         if record is not None:
+            # Starlette exposes the session as a plain dict; mutating it is
+            # automatically detected by SessionMiddleware at response time.
             request.session["_session_record_id"] = record.id
-            request.session.modified = True
         elif db.scalar(
             select(UserSession.id).where(
                 UserSession.session_id == session_id,
@@ -130,7 +131,8 @@ def current_user(request: Request, db: Session) -> User:
                 ))
                 if record is None:
                     return user
+            # Starlette exposes the session as a plain dict; mutating it is
+            # automatically detected by SessionMiddleware at response time.
             request.session["_session_record_id"] = record.id
-            request.session.modified = True
         db.expunge(record)
     return user

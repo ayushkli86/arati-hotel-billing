@@ -59,9 +59,7 @@
 
   <section class="page-heading xp-no-print">
     <div class="title-wrap">
-      <div class="title-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2.5" width="14" height="19" rx="2"></rect><path d="M8.5 7h7M8.5 11h2M13.5 11h2M8.5 15h2M13.5 15h2M8.5 19h7"></path></svg>
-      </div>
+      <div class="title-icon" aria-hidden="true"><i class="ph ph-calculator"></i></div>
       <div>
         <h1>Income &amp; Expenses</h1>
         <p class="heading-subtitle">Daily entry sheet · Aarati Hotel, Khandbari</p>
@@ -69,27 +67,27 @@
     </div>
     <div class="toolbar">
       <button class="btn btn-ghost day-nav-btn" id="prev-day-btn" type="button" data-date="{{ previous_day }}" aria-label="Previous day" title="Previous day">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        <i class="ph ph-caret-left" aria-hidden="true"></i>
       </button>
-      <input class="date-picker" id="business-date" type="date" value="{{ business_date }}" aria-label="Business date">
+      <span class="date-picker-icon" aria-hidden="true"><i class="ph ph-calendar"></i></span><input class="date-picker" id="business-date" type="date" value="{{ business_date }}" aria-label="Business date">
       <button class="btn btn-ghost day-nav-btn" id="next-day-btn" type="button" data-date="{{ next_day }}" aria-label="Next day" title="Next day">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        <i class="ph ph-caret-right" aria-hidden="true"></i>
       </button>
       {% if is_admin %}
       <a class="btn btn-green" href="/income-expenses/import">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v3h16v-3"></path></svg>
-        Import Excel
+
+        <i class="ph ph-file-xls mr-1" aria-hidden="true"></i>Import Excel
       </a>
       {% else %}
       <button class="btn btn-green" type="button" disabled title="Administrators only">Import Excel</button>
       {% endif %}
       <a class="btn btn-outline" href="/income-expenses/export.xlsx?date={{ business_date }}&amp;month={{ month }}">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3m0 0 4 4m-4-4L8 7M4 17v3h16v-3"></path></svg>
-        Export Excel
+
+        <i class="ph ph-file-xls mr-1" aria-hidden="true"></i>Export Excel
       </a>
       <button class="btn btn-ghost" id="print-btn" type="button">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6M6 18H4v-6h16v6h-2M8 14h8v7H8z"></path></svg>
-        Print
+
+        <i class="ph ph-printer mr-1" aria-hidden="true"></i>Print
       </button>
     </div>
   </section>
@@ -100,27 +98,25 @@
   </div>
 
   <div class="summary-strip">
-    <span class="status-pill">Status <strong>{{ report.summary.status|upper }}</strong></span>
+    <span class="status-pill"><i class="ph ph-activity mr-1" aria-hidden="true"></i>Status <strong>{{ report.summary.status|upper }}</strong></span>
   </div>
 
   <div class="toast-region" id="xp-toast-region" aria-live="polite"></div>
 
   <section class="ledger-card" aria-labelledby="income-heading">
     <div class="card-header">
-      <div class="round-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"></path></svg>
-      </div>
+      <div class="round-icon" aria-hidden="true"><i class="ph ph-trend-up"></i></div>
       <h2 id="income-heading">Income</h2>
       <span class="card-hint">Issued receipts &amp; manual entries · Grand Total below rows</span>
     </div>
     <div class="table-scroll">
       <div class="ledger-grid" id="income-table" data-kind="income" role="table" aria-label="Income" style="--cols: 52px minmax(180px, 1.5fr) 150px minmax(180px, 1.5fr) 76px">
         <div class="grid-row grid-head" role="row">
-          <div class="grid-cell index-cell" role="columnheader">#</div>
-          <div class="grid-cell" role="columnheader">Description</div>
-          <div class="grid-cell amount-column" role="columnheader">Amount (NPR)</div>
-          <div class="grid-cell" role="columnheader">Remarks</div>
-          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+          <div class="grid-cell index-cell" role="columnheader"><i class="ph ph-hash" aria-hidden="true"></i></div>
+          <div class="grid-cell" role="columnheader"><i class="ph ph-text-align-left mr-1" aria-hidden="true"></i>Description</div>
+          <div class="grid-cell amount-column" role="columnheader"><i class="ph ph-currency-inr mr-1" aria-hidden="true"></i>Amount (NPR)</div>
+          <div class="grid-cell" role="columnheader"><i class="ph ph-note-pencil mr-1" aria-hidden="true"></i>Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader"><i class="ph ph-gear" aria-hidden="true"></i></div>
         </div>
         <div class="grid-body" role="rowgroup">
           {% if not income_table_rows %}
@@ -132,7 +128,7 @@
           <div class="grid-cell"><input class="qa-desc" list="income-suggestions" placeholder="Description" aria-label="New income description" {{ "" if xp_can_write else "disabled" }}></div>
           <div class="grid-cell"><input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New income amount" {{ "" if xp_can_write else "disabled" }}></div>
           <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New income remarks" {{ "" if xp_can_write else "disabled" }}></div>
-          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add income row" {{ "" if xp_can_write else "disabled" }}>Add</button></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add income row" {{ "" if xp_can_write else "disabled" }}><i class="ph ph-plus mr-1" aria-hidden="true"></i>Add</button></div>
         </form>
         <div class="grid-row grand-total-row" role="row">
           <div class="grid-cell index-cell" role="cell"></div>
@@ -147,20 +143,18 @@
 
   <section class="ledger-card" aria-labelledby="expenses-heading">
     <div class="card-header">
-      <div class="round-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m0 0 5-5m-5 5-5-5"></path></svg>
-      </div>
+      <div class="round-icon" aria-hidden="true"><i class="ph ph-trend-down"></i></div>
       <h2 id="expenses-heading">Expenses</h2>
       <span class="card-hint">{{ "Editable · Ctrl+S to save" if xp_can_write else "Read-only" }} · Grand Total below rows</span>
     </div>
     <div class="table-scroll">
       <div class="ledger-grid" id="expense-table" data-kind="expenses" role="table" aria-label="Expenses" style="--cols: 52px minmax(180px, 1.5fr) 150px minmax(180px, 1.5fr) 76px">
         <div class="grid-row grid-head" role="row">
-          <div class="grid-cell index-cell" role="columnheader">#</div>
-          <div class="grid-cell" role="columnheader">Description</div>
-          <div class="grid-cell amount-column" role="columnheader">Amount (NPR)</div>
-          <div class="grid-cell" role="columnheader">Remarks</div>
-          <div class="grid-cell action-cell" role="columnheader">Actions</div>
+          <div class="grid-cell index-cell" role="columnheader"><i class="ph ph-hash" aria-hidden="true"></i></div>
+          <div class="grid-cell" role="columnheader"><i class="ph ph-text-align-left mr-1" aria-hidden="true"></i>Description</div>
+          <div class="grid-cell amount-column" role="columnheader"><i class="ph ph-currency-inr mr-1" aria-hidden="true"></i>Amount (NPR)</div>
+          <div class="grid-cell" role="columnheader"><i class="ph ph-note-pencil mr-1" aria-hidden="true"></i>Remarks</div>
+          <div class="grid-cell action-cell" role="columnheader"><i class="ph ph-gear" aria-hidden="true"></i></div>
         </div>
         <div class="grid-body" role="rowgroup">
           {% if not report.expenses %}
@@ -172,7 +166,7 @@
           <div class="grid-cell"><input class="qa-desc" list="expense-suggestions" placeholder="Description" aria-label="New expense description" {{ "" if xp_can_write else "disabled" }}></div>
           <div class="grid-cell"><input class="qa-amount" inputmode="decimal" placeholder="0.00" aria-label="New expense amount" {{ "" if xp_can_write else "disabled" }}></div>
           <div class="grid-cell"><input class="qa-remarks" placeholder="Remarks" aria-label="New expense remarks" {{ "" if xp_can_write else "disabled" }}></div>
-          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add expense row" {{ "" if xp_can_write else "disabled" }}>Add</button></div>
+          <div class="grid-cell action-cell"><button class="btn btn-outline quick-add-btn" type="submit" aria-label="Add expense row" {{ "" if xp_can_write else "disabled" }}><i class="ph ph-plus mr-1" aria-hidden="true"></i>Add</button></div>
         </form>
         <div class="grid-row grand-total-row" role="row">
           <div class="grid-cell index-cell" role="cell"></div>
@@ -185,10 +179,58 @@
     </div>
   </section>
 
+  <section class="ledger-card" aria-labelledby="daily-operations-expenses-heading">
+    <div class="card-header">
+      <div class="round-icon" aria-hidden="true"><i class="ph ph-basket"></i></div>
+      <h2 id="daily-operations-expenses-heading">Groceries &amp; Salary</h2>
+      <span class="card-hint">Entries saved from the Groceries page · included in expense totals</span>
+    </div>
+    <div class="table-scroll">
+      <table class="w-full min-w-[620px] text-sm">
+        <thead>
+          <tr class="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
+            <th class="px-3 py-2">Type</th>
+            <th class="px-3 py-2">Description</th>
+            <th class="px-3 py-2">Remarks</th>
+            <th class="px-3 py-2 text-right">Amount (NPR)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in grocery_rows %}
+          <tr class="border-b border-slate-100">
+            <td class="px-3 py-2 font-semibold">Grocery</td>
+            <td class="px-3 py-2">{{ row.description }}</td>
+            <td class="px-3 py-2 text-slate-500">{{ row.remarks }}</td>
+            <td class="px-3 py-2 text-right font-semibold tabular-nums">{{ money(row.amount) }}</td>
+          </tr>
+          {% endfor %}
+          {% for row in salary_rows %}
+          <tr class="border-b border-slate-100">
+            <td class="px-3 py-2 font-semibold">Salary</td>
+            <td class="px-3 py-2">{{ row.description }}</td>
+            <td class="px-3 py-2 text-slate-500">{{ row.remarks }}</td>
+            <td class="px-3 py-2 text-right font-semibold tabular-nums">{{ money(row.amount) }}</td>
+          </tr>
+          {% endfor %}
+          {% if not grocery_rows and not salary_rows %}
+          <tr><td colspan="4" class="px-3 py-5 text-center text-slate-500">No grocery or salary entries saved for this date.</td></tr>
+          {% endif %}
+        </tbody>
+        <tfoot>
+          <tr class="bg-slate-50 font-bold">
+            <td colspan="3" class="px-3 py-3">Groceries &amp; salary total</td>
+            <td class="px-3 py-3 text-right tabular-nums">{{ money(report.summary.grocery_total + report.summary.salary_total) }}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+    <p class="px-4 pb-4 text-xs text-slate-500">To add, edit, or delete these entries, open the Groceries page for the same date. They are displayed here for accounting visibility and are not duplicated as manual expenses.</p>
+  </section>
+
   <div class="action-row xp-no-print">
     <button class="btn btn-danger-ghost" id="reset-btn" type="button" {{ "" if xp_can_write else "disabled" }}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v6h6M20 20v-6h-6M5.5 15a7.5 7.5 0 0 0 12.9 1.7M18.5 9A7.5 7.5 0 0 0 5.6 7.3"></path></svg>
-      Reset
+
+      <i class="ph ph-arrow-counter-clockwise mr-1" aria-hidden="true"></i>Reset
     </button>
     {% if is_admin %}
       {% if report.summary.status != 'closed' %}
@@ -196,7 +238,7 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="business_date" value="{{ business_date }}">
         <input type="hidden" name="return_to" value="/income-expenses?date={{ business_date }}">
-        <button class="btn btn-outline" type="submit">Close Day</button>
+        <button class="btn btn-outline" type="submit"><i class="ph ph-lock mr-1" aria-hidden="true"></i>Close Day</button>
       </form>
       {% else %}
       <form class="inline-form reopen-form" method="post" action="/income-expenses/reopen">
@@ -205,13 +247,13 @@
         <input type="hidden" name="return_to" value="/income-expenses?date={{ business_date }}">
         <label for="xp-reopen-reason">Reopen reason</label>
         <input id="xp-reopen-reason" name="reason" placeholder="Reason required" aria-label="Reopen reason" required>
-        <button class="btn btn-outline" type="submit">Reopen Day</button>
+        <button class="btn btn-outline" type="submit"><i class="ph ph-lock-open mr-1" aria-hidden="true"></i>Reopen Day</button>
       </form>
       {% endif %}
     {% endif %}
     <button class="btn btn-primary" id="save-btn" type="button" {{ "" if xp_can_write else "disabled" }}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5zM8 3v6h8V3M8 21v-7h8v7"></path></svg>
-      Save
+
+      <i class="ph ph-floppy-disk mr-1" aria-hidden="true"></i>Save
     </button>
   </div>
 

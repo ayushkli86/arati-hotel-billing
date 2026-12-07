@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import create_engine, func, select
@@ -173,10 +173,14 @@ def test_dashboard_exposes_extend_action_and_extension_only_checks_added_dates()
     guest = Guest(full_name="Extension Regression Guest", name="Extension Regression Guest", phone="9800000456")
     session.add_all([room, guest])
     session.flush()
+    stay_checkout_local = (
+        datetime.now(ZoneInfo("Asia/Kathmandu")) + timedelta(days=1)
+    ).replace(hour=11, minute=0, second=0, microsecond=0, tzinfo=None)
+    stay_checkin_local = (stay_checkout_local - timedelta(days=2)).replace(hour=14)
     stay = Stay(
         room_id=room.id, guest_id=guest.id,
-        check_in=utc(datetime(2026, 12, 1, 14, 0)),
-        expected_checkout=utc(datetime(2026, 12, 3, 11, 0)),
+        check_in=utc(stay_checkin_local),
+        expected_checkout=utc(stay_checkout_local),
         status="checked_in", room_number=room.number, guest_name=guest.name,
         nightly_rate=Decimal("3000"), nights=2, business_date="2026-12-02",
         invoice_number="ARH-MANUAL-EXT-01",
@@ -203,8 +207,8 @@ def test_dashboard_exposes_extend_action_and_extension_only_checks_added_dates()
     # added extension window, so it must not prevent a valid extension.
     session.add(Reservation(
         room_id=room.id, guest_id=guest.id, guest_name=guest.name,
-        guest_phone=guest.phone, check_in=utc(datetime(2026, 12, 1, 13, 0)),
-        check_out=utc(datetime(2026, 12, 2, 9, 0)), nightly_rate=Decimal("3000"),
+        guest_phone=guest.phone, check_in=utc(stay_checkin_local - timedelta(hours=1)),
+        check_out=utc(stay_checkin_local + timedelta(hours=1)), nightly_rate=Decimal("3000"),
         status="confirmed", business_date="2026-12-01",
     ))
     session.add(User(
@@ -229,13 +233,15 @@ def test_dashboard_exposes_extend_action_and_extension_only_checks_added_dates()
         modal = client.get(f"/rooms/{room.id}/extend")
         assert modal.status_code == 200
         token = re.search(r'name="csrf_token" value="([^"]+)"', modal.text).group(1)
+        extension_checkout_local = stay_checkout_local + timedelta(days=1)
         extended = client.post(f"/rooms/{room.id}/extend", data={
-            "csrf_token": token, "check_out": "2026-12-04T11:00",
+            "csrf_token": token,
+            "check_out": extension_checkout_local.strftime("%Y-%m-%dT%H:%M"),
         }, headers={"HX-Request": "true"}, follow_redirects=False)
         assert extended.status_code == 204
         session.refresh(stay)
         session.refresh(extension_invoice)
-        assert stay.expected_checkout == utc(datetime(2026, 12, 4, 11, 0))
+        assert stay.expected_checkout == utc(extension_checkout_local)
         assert stay.nights == 3
         assert extension_invoice.total == Decimal("9000.00")
         assert extension_invoice.balance == Decimal("7000.00")

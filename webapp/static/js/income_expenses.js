@@ -18,8 +18,8 @@
     maximumFractionDigits: 2,
   });
   const fmt = (value) => money(value);
-  const editIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l11-11-4-4L4 16v4Z"></path><path d="m13.5 6.5 4 4"></path></svg>';
-  const trashIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"></path></svg>';
+  const editIcon = '<i class="ph ph-pencil-simple" aria-hidden="true"></i>';
+  const trashIcon = '<i class="ph ph-trash" aria-hidden="true"></i>';
 
   let selectedDate = cfg.businessDate || '';
   let tempId = -1;

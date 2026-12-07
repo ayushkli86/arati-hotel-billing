@@ -32,7 +32,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import httpx
-from sqlalchemy import and_, func, inspect, or_, select, text, update
+from sqlalchemy import and_, case, func, inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -53,7 +53,7 @@ from .accounting_service import AccountingCloseScheduler
 from .database import Base, SessionLocal, engine, get_db
 from .seed_menu import MENU as MENU_ITEMS
 from .models import (
-    AuditLog, CatalogItem, DailyReport, Guest, HotelSetting, Invoice, InvoiceItem,
+    AuditLog, CatalogItem, DailyReport, FuturePayment, Guest, HotelSetting, Invoice, InvoiceItem,
     Kot, MenuItem, Order, Payment, Refund, Reservation, Room, RoomCharge, Stay,
     User, UserSession,
 )
@@ -1569,6 +1569,285 @@ def _room_action_response(message: str | None = None, kind: str = "success") -> 
     })
 
 
+@app.get("/future", response_class=HTMLResponse)
+def future_page(request: Request, db: Session = Depends(get_db)):
+    user_or_redirect(request, db)
+    today = local_now().date().isoformat()
+    today_start_utc = datetime.combine(
+        date.fromisoformat(today), time.min, BUSINESS_TZ_LOCAL,
+    ).astimezone(timezone.utc).replace(tzinfo=None)
+    reservations = db.scalars(
+        select(Reservation).options(selectinload(Reservation.room), selectinload(Reservation.guest))
+        .where(Reservation.status.in_(("confirmed", "checked_in")), Reservation.check_out >= today_start_utc)
+        .order_by(Reservation.check_in, Reservation.id)
+    ).all()
+    payments = db.scalars(
+        select(FuturePayment).options(
+            selectinload(FuturePayment.reservation).selectinload(Reservation.room),
+            selectinload(FuturePayment.reservation).selectinload(Reservation.guest),
+            selectinload(FuturePayment.payment),
+        ).where(FuturePayment.status.in_(("scheduled", "received")))
+        .order_by(FuturePayment.due_date, FuturePayment.id)
+    ).all()
+    guest_ids = {row.reservation.guest_id for row in payments if row.reservation.guest_id}
+    eligible_invoices_by_guest: dict[int, list[Invoice]] = {}
+    if guest_ids:
+        eligible_invoices = db.scalars(
+            select(Invoice).options(selectinload(Invoice.room)).where(
+                Invoice.guest_id.in_(guest_ids),
+                Invoice.status.in_(("issued", "partial")),
+                Invoice.is_draft.is_(False),
+                Invoice.balance > 0,
+            ).order_by(Invoice.issue_date.desc(), Invoice.id.desc())
+        ).all()
+        for invoice in eligible_invoices:
+            if _is_demo_invoice(invoice):
+                continue
+            eligible_invoices_by_guest.setdefault(invoice.guest_id, []).append(invoice)
+    return render(request, "future.html", db, {
+        "reservations": reservations, "future_payments": payments, "today": today,
+        "payment_methods": _payment_methods(db),
+        "schedule_keys": {row.id: secrets.token_urlsafe(24) for row in reservations},
+        "eligible_invoices_by_guest": eligible_invoices_by_guest,
+    })
+
+
+@app.post("/future/reservations/{reservation_id}/cancel")
+async def future_reservation_cancel(request: Request, reservation_id: int, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    reservation = lock_reservation(db, reservation_id)
+    if reservation is None:
+        raise HTTPException(404, "Reservation not found.")
+    if reservation.status != "confirmed":
+        raise HTTPException(409, "Only confirmed future reservations can be cancelled here. Checked-in stays must be checked out separately.")
+    reason = str(form.get("cancel_reason", "")).strip() or "Cancelled from Future Bookings & Payments"
+    if len(reason) > 1000:
+        raise HTTPException(422, "Cancellation reason must be 1,000 characters or fewer.")
+
+    room = lock_room(db, reservation.room_id)
+    transition_reservation(db, user, reservation, "cancelled", reason=reason)
+    # Remove unpaid reminders while retaining any advances already received.
+    db.execute(update(FuturePayment).where(
+        FuturePayment.reservation_id == reservation.id,
+        FuturePayment.status == "scheduled",
+    ).values(status="cancelled"))
+    if reservation.deposit > 0 and reservation.deposit_status != "forfeited":
+        reservation.deposit_status = "forfeited"
+        now = local_now()
+        db.add(Refund(
+            invoice_id=None, invoice_number="", kind="deposit_forfeiture", method="N/A",
+            amount=reservation.deposit, reason=f"Deposit forfeited: {reason}",
+            refunded_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+            business_date=now.date().isoformat(), user_id=user.id,
+            created_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+        ))
+    if room is not None and room.status == "reserved":
+        remaining_reservation = db.scalar(select(Reservation.id).where(
+            Reservation.room_id == room.id,
+            Reservation.status == "confirmed",
+            Reservation.id != reservation.id,
+        ).limit(1))
+        if remaining_reservation is None:
+            room.status = "available"
+    _audit(db, user, "reservation.cancel", "reservation", str(reservation.id),
+           f"{reservation.guest_name} · cancelled from future bookings · {reason}")
+    db.commit()
+    return RedirectResponse(toast_url("/future", "Future reservation cancelled. Unpaid scheduled payments were cancelled; received advances remain recorded.", "warning"), status_code=303)
+
+
+@app.post("/future/payments")
+async def future_payment_create(request: Request, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    try:
+        reservation_id = int(str(form.get("reservation_id", "")))
+        reservation = db.scalar(select(Reservation).where(Reservation.id == reservation_id).with_for_update())
+        if reservation is None or reservation.status not in {"confirmed", "checked_in"}:
+            raise ValueError("Choose an active confirmed or checked-in reservation.")
+        due_date = date.fromisoformat(str(form.get("due_date", ""))).isoformat()
+        if due_date < local_now().date().isoformat():
+            raise ValueError("A scheduled payment date cannot be in the past.")
+        amount = Decimal(str(form.get("amount", ""))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if not amount.is_finite() or amount <= 0 or amount > Decimal("9999999999.99"):
+            raise ValueError("Enter a valid payment amount greater than zero.")
+        note = str(form.get("note", "")).strip()
+        if len(note) > 500:
+            raise ValueError("Payment note must be 500 characters or fewer.")
+        key = str(form.get("idempotency_key", "")).strip()[:100] or secrets.token_urlsafe(32)
+        existing = db.scalar(select(FuturePayment).where(FuturePayment.idempotency_key == key))
+        if existing:
+            return RedirectResponse(toast_url("/future", "This scheduled payment was already saved.", "info"), status_code=303)
+        db.add(FuturePayment(
+            reservation_id=reservation.id, amount=amount, due_date=due_date,
+            status="scheduled", note=note, idempotency_key=key,
+            created_at=local_now().astimezone(timezone.utc).replace(tzinfo=None), user_id=user.id,
+        ))
+        _audit(db, user, "future_payment.schedule", "reservation", str(reservation.id), f"NPR {amount:.2f} due {due_date}")
+        db.commit()
+        return RedirectResponse(toast_url("/future", "Future payment scheduled.", "success"), status_code=303)
+    except (ValueError, InvalidOperation) as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/future/payments/{future_payment_id}/receive")
+async def future_payment_receive(request: Request, future_payment_id: int, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    future_payment = db.scalar(select(FuturePayment).where(FuturePayment.id == future_payment_id).with_for_update())
+    if future_payment is None:
+        raise HTTPException(404, "Scheduled payment not found.")
+    if future_payment.status == "received" and future_payment.payment_id:
+        return RedirectResponse(toast_url("/future", "This advance was already recorded.", "info"), status_code=303)
+    if future_payment.status != "scheduled":
+        raise HTTPException(409, "Only scheduled payments can be marked received.")
+    method = str(form.get("method", "Cash")).strip()
+    if method not in _payment_methods(db):
+        raise HTTPException(422, "Choose a valid payment method.")
+    now = local_now()
+    payment = Payment(
+        amount=future_payment.amount, method=method, paid_at=now.astimezone(timezone.utc).replace(tzinfo=None),
+        received_by=user.username, invoice_number=f"RES-{future_payment.reservation_id}",
+        business_date=now.date().isoformat(), user_id=user.id, entry_type="advance",
+        idempotency_key=f"future-payment-{future_payment.id}",
+        note=f"Reservation advance · {future_payment.note}".strip(),
+    )
+    db.add(payment)
+    db.flush()
+    future_payment.payment_id = payment.id
+    future_payment.status = "received"
+    future_payment.method = method
+    future_payment.received_at = now.astimezone(timezone.utc).replace(tzinfo=None)
+    _audit(db, user, "future_payment.receive", "reservation", str(future_payment.reservation_id), f"NPR {future_payment.amount:.2f} received as unapplied advance")
+    db.commit()
+    return RedirectResponse(toast_url("/future", "Advance recorded in the payment ledger. It remains unapplied until linked to a receipt.", "success"), status_code=303)
+
+
+@app.post("/future/payments/{future_payment_id}/allocate")
+async def future_payment_allocate(request: Request, future_payment_id: int, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+
+    future_payment = db.scalar(
+        select(FuturePayment).where(FuturePayment.id == future_payment_id).with_for_update()
+    )
+    if future_payment is None:
+        raise HTTPException(404, "Reservation advance not found.")
+    if future_payment.status != "received" or future_payment.payment_id is None:
+        raise HTTPException(409, "Only an advance that has actually been received can be allocated.")
+
+    payment = db.scalar(
+        select(Payment).where(Payment.id == future_payment.payment_id).with_for_update()
+    )
+    reservation = db.get(Reservation, future_payment.reservation_id)
+    if payment is None or reservation is None:
+        raise HTTPException(409, "The reservation advance ledger link is incomplete.")
+    if payment.entry_type != "advance" or payment.invoice_id is not None:
+        raise HTTPException(409, "This advance has already been allocated or otherwise linked.")
+
+    try:
+        invoice_id = int(str(form.get("invoice_id", "")).strip())
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, "Choose an issued receipt for this guest.") from exc
+    invoice = db.scalar(select(Invoice).where(Invoice.id == invoice_id).with_for_update())
+    if invoice is None:
+        raise HTTPException(404, "Receipt not found.")
+    if invoice.guest_id != reservation.guest_id:
+        raise HTTPException(422, "An advance can only be allocated to a receipt belonging to the same guest.")
+    if invoice.status not in {"issued", "partial"} or invoice.is_draft or _is_demo_invoice(invoice):
+        raise HTTPException(409, "Choose a genuine issued receipt that is still open for payment.")
+
+    amount = Decimal(str(payment.amount or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    scheduled_amount = Decimal(str(future_payment.amount or 0)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP,
+    )
+    outstanding = Decimal(str(invoice.balance or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if not amount.is_finite() or amount <= 0 or amount != scheduled_amount:
+        raise HTTPException(409, "The recorded advance amount does not match its reservation payment entry.")
+    if outstanding <= 0:
+        raise HTTPException(409, "This receipt has no outstanding balance.")
+    if amount > outstanding:
+        raise HTTPException(
+            422,
+            f"The advance ({money(amount)}) is greater than this receipt's outstanding balance ({money(outstanding)}). Choose a receipt with enough balance.",
+        )
+
+    # Reclassify the original cash receipt; do not create a second cash entry.
+    # Conditional updates make allocation one-time even when two staff submit
+    # the same advance at nearly the same moment.
+    payment_note = (
+        f"{payment.note or 'Reservation advance'} · allocated to receipt {invoice.invoice_number}"
+    )[:2000]
+    payment_update = db.execute(
+        update(Payment).where(
+            Payment.id == payment.id,
+            Payment.entry_type == "advance",
+            Payment.invoice_id.is_(None),
+        ).values(
+            invoice_id=invoice.id,
+            invoice_number=invoice.invoice_number,
+            entry_type="payment",
+            note=payment_note,
+        ).execution_options(synchronize_session=False)
+    )
+    if payment_update.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "This advance has already been allocated. Refresh the Future Payments page.")
+
+    invoice_update = db.execute(
+        update(Invoice).where(
+            Invoice.id == invoice.id,
+            Invoice.status.in_(("issued", "partial")),
+            Invoice.is_draft.is_(False),
+            Invoice.balance >= amount,
+        ).values(
+            paid_amount=Invoice.paid_amount + amount,
+            balance=Invoice.balance - amount,
+            status=case((Invoice.balance == amount, "paid"), else_="partial"),
+        ).execution_options(synchronize_session=False)
+    )
+    if invoice_update.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "The receipt balance changed before allocation. Refresh and try again.")
+
+    db.refresh(payment)
+    db.refresh(invoice)
+    if invoice.balance == 0 and invoice.stay is not None and invoice.stay.status == "checked_out":
+        invoice.stay.room.status = "dirty"
+        invoice.stay.room.housekeeping_status = "dirty"
+
+    _audit(
+        db, user, "future_payment.allocate", "payment", str(payment.id),
+        f"Reservation {reservation.id} advance NPR {amount:.2f} allocated to receipt {invoice.invoice_number}; no new cash entry created",
+    )
+    db.commit()
+    return RedirectResponse(
+        toast_url("/future", f"{money(amount)} advance allocated to receipt {invoice.invoice_number}.", "success"),
+        status_code=303,
+    )
+
+
+@app.post("/future/payments/{future_payment_id}/cancel")
+async def future_payment_cancel(request: Request, future_payment_id: int, db: Session = Depends(get_db)):
+    user = user_or_redirect(request, db)
+    form = await request.form()
+    check_csrf(request, str(form.get("csrf_token", "")))
+    future_payment = db.scalar(select(FuturePayment).where(FuturePayment.id == future_payment_id).with_for_update())
+    if future_payment is None:
+        raise HTTPException(404, "Scheduled payment not found.")
+    if future_payment.status != "scheduled":
+        raise HTTPException(409, "Only unpaid scheduled amounts can be cancelled. Received advances require a separate refund/reversal.")
+    future_payment.status = "cancelled"
+    _audit(db, user, "future_payment.cancel", "reservation", str(future_payment.reservation_id), f"NPR {future_payment.amount:.2f} scheduled payment cancelled")
+    db.commit()
+    return RedirectResponse(toast_url("/future", "Scheduled payment cancelled.", "success"), status_code=303)
+
+
 def _room_action_result(request: Request, message: str | None = None, kind: str = "success"):
     """Return an HTMX event or a browser redirect for progressive enhancement."""
     if request.headers.get("HX-Request", "").lower() == "true":
@@ -1660,10 +1939,37 @@ def _bounded_money(value: Decimal, label: str, maximum: Decimal = MAX_MONEY_INPU
     return value
 
 
-def _draft_access(invoice: Invoice, user: User) -> None:
-    """A draft belongs to the person who created it; admins may open any."""
-    if invoice.user_id is not None and invoice.user_id != user.id and user.role != "admin":
-        raise HTTPException(403, "This draft receipt belongs to another staff account.")
+def _draft_access(
+    invoice: Invoice, user: User, *, db: Session | None = None,
+    room_ids: list[int] | None = None,
+) -> None:
+    """Restrict private drafts, but let staff share a multi-room group folio."""
+    if invoice.user_id is None or invoice.user_id == user.id or user.role == "admin":
+        return
+
+    # A multi-room reservation is one guest folio shared across its rooms.
+    # Staff working at any room in that same booking group must be able to
+    # reopen/update the common draft, even if another staff member created it.
+    if db is not None and invoice.stay_id is not None:
+        anchor_stay = db.get(Stay, invoice.stay_id)
+        reservation = (
+            db.get(Reservation, anchor_stay.reservation_id)
+            if anchor_stay is not None and anchor_stay.reservation_id else None
+        )
+        group_id = reservation.booking_group_id if reservation is not None else None
+        if group_id and anchor_stay is not None and anchor_stay.guest_id == invoice.guest_id:
+            group_room_ids = set(db.scalars(select(Reservation.room_id).where(
+                Reservation.booking_group_id == group_id,
+            )).all())
+            requested_room_ids = {int(value) for value in (room_ids or []) if int(value) > 0}
+            if (
+                len(group_room_ids) > 1
+                and invoice.room_id in group_room_ids
+                and (not requested_room_ids or requested_room_ids.issubset(group_room_ids))
+            ):
+                return
+
+    raise HTTPException(403, "This draft receipt belongs to another staff account.")
 
 
 def _stay_has_shared_billing(db: Session, stay: Stay) -> bool:
@@ -2107,7 +2413,7 @@ def room_checkout_modal(request: Request, room_id: int, db: Session = Depends(ge
 @app.post("/rooms/{room_id}/checkout")
 def room_checkout(
     request: Request, room_id: int, csrf_token: str = Form(""),
-    amount_paid: str = Form("0"), payment_method: str = Form("Cash"),
+    amount_paid: str = Form("0"), payment_method: str = Form(""),
     stay_id: int = Form(0), also_checkout_stay_ids: list[int] = Form([]),
     db: Session = Depends(get_db),
 ):
@@ -2168,8 +2474,8 @@ def room_checkout(
             raise ValueError("Enter a valid amount received.") from exc
         if not paid_value.is_finite() or paid_value < 0:
             raise ValueError("Amount received cannot be negative.")
-        if payment_method not in _payment_methods(db):
-            raise ValueError("Choose a valid payment method.")
+        if paid_value > 0 and payment_method not in _payment_methods(db):
+            raise ValueError("Choose a valid payment method for the amount received.")
         
         if stay.guest_id is None or db.get(Guest, stay.guest_id) is None:
             raise ValueError("The active stay has no valid guest record.")
@@ -2250,12 +2556,27 @@ def room_checkout(
         for checkout_stay in stays_to_checkout:
             checkout_stay.checkout_key = f"checkout:stay:{checkout_stay.id}"
             _audit(db, user, "stay.check_out", "stay", str(checkout_stay.id),
-                   f"checked out room {checkout_stay.room_number} for {guest.name}, settled against {invoiced_invoice.invoice_number}")
+                   f"checked out room {checkout_stay.room_number} for {guest.name}; receipt {invoiced_invoice.invoice_number} remains on the guest ledger")
         if not invoiced_invoice.checkout_key:
             invoiced_invoice.checkout_key = stay.checkout_key
         db.commit()
         room_list = ", ".join(str(number) for number in checked_out_room_numbers)
-        return _room_action_result(request, f'Room(s) {room_list} checked out and settled against {invoiced_invoice.invoice_number}.')
+        remaining_balance = Decimal(str(invoiced_invoice.balance or 0)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        if paid_value > 0:
+            message = (
+                f"Room(s) {room_list} checked out. {paid_value:.2f} received; "
+                f"{remaining_balance:.2f} remains due on receipt {invoiced_invoice.invoice_number}."
+            )
+        elif remaining_balance > 0:
+            message = (
+                f"Room(s) {room_list} checked out without collecting payment. "
+                f"{remaining_balance:.2f} remains due on receipt {invoiced_invoice.invoice_number}."
+            )
+        else:
+            message = f"Room(s) {room_list} checked out. Receipt {invoiced_invoice.invoice_number} is fully paid."
+        return _room_action_result(request, message)
     
     except HTTPException as exc:
         db.rollback()
@@ -2821,13 +3142,27 @@ def room_reserve_modal(request: Request, room_id: int, db: Session = Depends(get
         or room.status in {"dirty", "maintenance"}
     ):
         raise HTTPException(409, "This room is inactive, out of service, or awaiting cleaning.")
+    active_stay = db.scalar(
+        select(Stay).where(Stay.room_id == room.id, Stay.status == "checked_in")
+        .order_by(Stay.check_in.desc(), Stay.id.desc()).limit(1)
+    )
+    default_checkin = local_now() + timedelta(days=1)
+    if active_stay is not None:
+        active_checkout = active_stay.expected_checkout or active_stay.check_out
+        if active_checkout is not None:
+            # Stay timestamps are stored as naive UTC; show the next booking
+            # just after the current guest's expected departure in Kathmandu.
+            default_checkin = (
+                active_checkout.replace(tzinfo=timezone.utc).astimezone(BUSINESS_TZ_LOCAL)
+                + timedelta(minutes=15)
+            )
     return render(request, "partials/room_reserve_modal.html", db, {
         "room": room, "guests": db.scalars(
             select(Guest).where(Guest.active.is_(True)).order_by(Guest.name)
         ).all(),
         "idempotency_key": secrets.token_urlsafe(24),
-        "checkin_local": (local_now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
-        "checkout_local": (local_now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
+        "checkin_local": default_checkin.strftime("%Y-%m-%dT%H:%M"),
+        "checkout_local": (default_checkin + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M"),
     })
 
 
@@ -2943,7 +3278,12 @@ async def room_reserve(request: Request, room_id: int, db: Session = Depends(get
             user_id=user.id,
         )
         db.add(reservation)
-        room.status = "reserved"
+        # A future reservation must never replace the live occupancy state of
+        # a room that still has an active guest. The reservation itself is
+        # tracked separately and becomes the room's visible status only after
+        # the current stay has checked out.
+        if room.status == "available":
+            room.status = "reserved"
         _audit(
             db, user, "reservation.create", "reservation", room.number,
             f"{guest.name} · {check_in.isoformat()} to {check_out.isoformat()}",
@@ -3027,6 +3367,10 @@ async def reservation_edit(request: Request, reservation_id: int, db: Session = 
             raise ValueError("The reservation room is no longer active.")
         guest_id = str(form.get("guest_id", "")).strip()
         guest = _guest_from_form(db, guest_id)
+        if guest_id and (not guest_id.isdigit() or guest is None):
+            raise ValueError("The selected guest no longer exists. Refresh and try again.")
+        if guest is not None and not guest.active:
+            raise ValueError("Select an active guest.")
         name = str(form.get("guest_name", "")).strip()
         if guest is None and not name:
             raise ValueError("Enter a guest name to reserve this room.")
@@ -3040,6 +3384,15 @@ async def reservation_edit(request: Request, reservation_id: int, db: Session = 
         check_out = _parse_local_datetime(str(form.get("check_out", "")), "check-out")
         if check_out <= check_in:
             raise ValueError("Expected check-out must be after check-in.")
+        active_checkout = func.coalesce(Stay.expected_checkout, Stay.check_out)
+        active_stay = db.scalar(select(Stay.id).where(
+            Stay.room_id == room.id,
+            Stay.status == "checked_in",
+            Stay.check_in < check_out,
+            or_(active_checkout.is_(None), active_checkout > check_in),
+        ).limit(1))
+        if active_stay is not None:
+            raise ValueError("The requested dates overlap an active stay in this room.")
         overlap = db.scalar(select(Reservation.id).where(
             Reservation.room_id == room.id, Reservation.id != reservation.id,
             Reservation.status.in_(("confirmed", "checked_in")),
@@ -3315,6 +3668,13 @@ async def reservation_cancel(
         raise HTTPException(422, "Cancellation reason must be 1,000 characters or fewer.")
     room = lock_room(db, reservation.room_id)
     transition_reservation(db, user, reservation, "cancelled", reason=reason)
+    # A cancelled booking must not leave unpaid future reminders active.
+    # Advances already received are deliberately retained for a separately
+    # authorized refund/reversal rather than silently erased.
+    db.execute(update(FuturePayment).where(
+        FuturePayment.reservation_id == reservation.id,
+        FuturePayment.status == "scheduled",
+    ).values(status="cancelled"))
     if reservation.deposit > 0 and reservation.deposit_status != "forfeited":
         reservation.deposit_status = "forfeited"
         now = local_now()
@@ -4209,7 +4569,7 @@ def new_invoice_page(
         )
         if draft is None:
             raise HTTPException(404, "Draft receipt not found.")
-        _draft_access(draft, user)
+        _draft_access(draft, user, db=db, room_ids=[room_id] if room_id is not None else [])
         page_data["invoice_number"] = draft.invoice_number
         room_ids_by_line = {
             f"Room {room.number} - {room.type}": room.id
@@ -4620,7 +4980,7 @@ async def create_invoice(request: Request, db: Session = Depends(get_db)):
             )
             if existing_draft is None:
                 raise ValueError("This receipt is no longer a draft. Refresh and try again.")
-            _draft_access(existing_draft, user)
+            _draft_access(existing_draft, user, db=db, room_ids=room_ids)
             if guest is None or existing_draft.guest_id != guest.id:
                 raise ValueError(
                     "This draft belongs to a different guest. Reopen the original guest's draft "
@@ -5019,6 +5379,11 @@ async def kots_api_save(request: Request, db: Session = Depends(get_db)):
         kot = db.get(Kot, int(kot_id))
         if kot is None:
             raise HTTPException(404, "KOT not found.")
+        if kot.invoice_id is not None:
+            raise HTTPException(
+                409,
+                "This kitchen ticket is already linked to a receipt and can no longer be edited. Add a new ticket for extra items.",
+            )
     invoice_id = str(payload.get("invoice_id") or "").strip()
     invoice = None
     if invoice_id:
@@ -5945,7 +6310,7 @@ async def delete_invoice_draft(
     invoice = db.get(Invoice, invoice_id)
     if invoice is None or invoice.status != "draft":
         raise HTTPException(404, "Draft receipt not found.")
-    _draft_access(invoice, user)
+    _draft_access(invoice, user, db=db)
     if _invoice_has_active_stays(db, invoice):
         raise HTTPException(
             409,
@@ -6261,6 +6626,16 @@ def payments_page(
         ).all()
         if not _is_demo_invoice(payment.invoice)
     ][:300]
+    advance_ids = [payment.id for payment in payments if payment.entry_type == "advance"]
+    future_payment_by_payment_id = {}
+    if advance_ids:
+        future_payment_rows = db.scalars(select(FuturePayment).options(
+            selectinload(FuturePayment.reservation).selectinload(Reservation.room),
+            selectinload(FuturePayment.reservation).selectinload(Reservation.guest),
+        ).where(FuturePayment.payment_id.in_(advance_ids))).all()
+        future_payment_by_payment_id = {
+            row.payment_id: row for row in future_payment_rows if row.payment_id is not None
+        }
     refunds = [
         {"refund": row[0], "invoice": row[1]}
         for row in db.execute(
@@ -6296,6 +6671,7 @@ def payments_page(
     return render(request, "payments.html", db,
                   {
                       "payments": payments, "refunds": refunds,
+                      "future_payment_by_payment_id": future_payment_by_payment_id,
                       "start": start, "end": end, "method": method, "invoice_filter": invoice,
                       "payment_methods": payment_methods,
                       "collected_today": collected_today, "cash_today": cash_today,
@@ -6576,8 +6952,17 @@ def generate_daily_close(
     except ValueError as exc:
         db.rollback()
         raise HTTPException(422, str(exc)) from exc
+    generated = report.status == "generated"
+    message = (
+        "Daily closing report generated."
+        if generated else
+        "Daily closing report generation failed. Open the report details and check the recorded error."
+    )
     return RedirectResponse(
-        toast_url(f"/analysis?daily_status={report.status}", "Daily closing report generated.", "success"),
+        toast_url(
+            f"/analysis?daily_status={report.status}", message,
+            "success" if generated else "error",
+        ),
         status_code=303,
     )
 
@@ -6610,8 +6995,17 @@ def regenerate_daily_close(
     except ValueError as exc:
         db.rollback()
         raise HTTPException(422, str(exc)) from exc
+    generated = report.status == "generated"
+    message = (
+        "Daily closing report regenerated."
+        if generated else
+        "Daily closing report regeneration failed. The previous report remains available."
+    )
     return RedirectResponse(
-        toast_url(f"/analysis?daily_status={report.status}", "Daily closing report regenerated.", "success"),
+        toast_url(
+            f"/analysis?daily_status={report.status}", message,
+            "success" if generated else "error",
+        ),
         status_code=303,
     )
 
@@ -7009,15 +7403,21 @@ def _calendar_bins(db: Session, range_start_iso: str, range_end_iso: str, month_
         bins[cur.isoformat()] = dict(empty_value)
         cur += timedelta(days=1)
 
-    for day_iso, count, total in db.execute(
-        select(Invoice.bill_date, func.count(Invoice.id), func.coalesce(func.sum(Invoice.total), 0.0))
-        .where(Invoice.bill_date >= range_start_iso, Invoice.bill_date <= range_end_iso,
-               Invoice.status != "void")
-        .group_by(Invoice.bill_date)
-    ).all():
-        if day_iso in bins:
-            bins[day_iso]["invoices"] = int(count)
-            bins[day_iso]["sales"] = float(total)
+    calendar_invoices = db.scalars(
+        select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room)).where(
+            Invoice.bill_date >= range_start_iso,
+            Invoice.bill_date <= range_end_iso,
+            Invoice.status != "void",
+            Invoice.is_draft.is_(False),
+        )
+    ).all()
+    for invoice in calendar_invoices:
+        if _is_demo_invoice(invoice) or invoice.bill_date not in bins:
+            continue
+        bins[invoice.bill_date]["invoices"] += 1
+        bins[invoice.bill_date]["sales"] = round(
+            bins[invoice.bill_date]["sales"] + float(invoice.total or 0), 2,
+        )
     for day_iso, count, total in db.execute(
         select(Payment.business_date, func.count(Payment.id), func.coalesce(func.sum(Payment.amount), 0.0))
         .where(Payment.business_date >= range_start_iso, Payment.business_date <= range_end_iso)
@@ -7178,11 +7578,15 @@ def calendar_page(
     bins = _calendar_bins(db, grid_start.strftime("%Y-%m-%d"), grid_end.strftime("%Y-%m-%d"), grid_start, grid_end)
 
     day_iso = selected.isoformat()
-    day_invoices = db.scalars(
+    day_invoice_candidates = db.scalars(
         select(Invoice).options(selectinload(Invoice.guest), selectinload(Invoice.room))
-        .where(Invoice.bill_date == day_iso, Invoice.status != "void")
-        .order_by(Invoice.issue_date, Invoice.id)
+        .where(
+            Invoice.bill_date == day_iso,
+            Invoice.status != "void",
+            Invoice.is_draft.is_(False),
+        ).order_by(Invoice.issue_date, Invoice.id)
     ).all()
+    day_invoices = [invoice for invoice in day_invoice_candidates if not _is_demo_invoice(invoice)]
     selected_start_dt, selected_end_dt = business_window(selected)
     day_payments = db.scalars(
         select(Payment).where(or_(
@@ -8877,6 +9281,8 @@ def income_expenses_page(request: Request, db: Session = Depends(get_db)):
         "report": report,
         "month": month,
         "monthly": monthly,
+        "grocery_rows": report.get("grocery_rows", []),
+        "salary_rows": report.get("salary_rows", []),
         "view": view,
         "compare_date": compare_date,
         "compare_report": compare_report,

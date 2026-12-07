@@ -595,6 +595,11 @@ body {
 .page-heading > span:not(.page-subtitle) {
   flex: 0 0 auto;
 }
+/* A title row may itself use flex for its icon and text. Keep that row
+   flexible when it is the first child, while action groups stay intrinsic. */
+.page-heading > div:first-child {
+  flex: 1 1 20rem;
+}
 .page-title {
   display: flex;
   align-items: center;

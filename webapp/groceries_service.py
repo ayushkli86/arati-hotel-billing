@@ -183,10 +183,16 @@ def save_bank_rows(
     for item in payload:
         business_date = parse_day(str(item.get("business_date") or ""))
         _ensure_open(db, business_date, allow_closed=allow_closed)
-        debit = cents(dec(item.get("debit")))
-        credit = cents(dec(item.get("credit")))
+        raw_debit = dec(item.get("debit"))
+        raw_credit = dec(item.get("credit"))
+        if not raw_debit.is_finite() or not raw_credit.is_finite():
+            raise ValueError("Debit and credit must be finite valid amounts.")
+        debit = cents(raw_debit)
+        credit = cents(raw_credit)
         if debit < ZERO or credit < ZERO:
             raise ValueError("Debit and credit cannot be negative.")
+        if debit > ZERO and credit > ZERO:
+            raise ValueError("Enter either a debit or a credit, not both.")
         if debit == ZERO and credit == ZERO:
             raise ValueError("Enter a debit or credit amount.")
         values = {

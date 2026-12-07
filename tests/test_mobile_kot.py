@@ -17,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 from webapp import auth
 from webapp.database import Base, get_db
 from webapp.main import app
-from webapp.models import CatalogItem, Guest, HotelSetting, Kot, Room, RoomCharge, Stay, User
+from webapp.models import CatalogItem, Guest, HotelSetting, Invoice, Kot, Room, RoomCharge, Stay, User
 
 
 @pytest.fixture()
@@ -70,6 +70,40 @@ def csrf_from_page(page_text: str) -> str:
     )
     assert match is not None
     return match.group(1)
+
+
+def test_billed_kot_cannot_be_edited_through_api(app_db):
+    guest = app_db.scalar(select(Guest))
+    room = app_db.scalar(select(Room))
+    invoice = Invoice(
+        invoice_number="INV-KOT-LOCK", guest_id=guest.id, room_id=room.id,
+        guest_name=guest.name, room_number=room.number, bill_date="2026-10-29",
+        total=Decimal("250"), paid_amount=Decimal("0"), balance=Decimal("250"),
+        status="issued", is_draft=False,
+    )
+    app_db.add(invoice)
+    app_db.flush()
+    original_items = json.dumps([{"particular": "Chicken Momo", "qty": 1, "rate": 250, "amount": 250}])
+    kot = Kot(
+        kot_number="KOT-LOCK-1", guest_id=guest.id, guest_name=guest.name,
+        room_number=room.number, invoice_id=invoice.id, items=original_items,
+        total=Decimal("250"), status="saved", business_date="2026-10-29",
+    )
+    app_db.add(kot)
+    app_db.commit()
+
+    client = TestClient(app)
+    login(client)
+    page = client.get("/mobile/kot")
+    token = csrf_from_page(page.text)
+    response = client.post("/kots/api/save", json={
+        "csrf_token": token, "kot_id": str(kot.id),
+        "items": [{"particular": "Changed after billing", "qty": 1, "rate": 1, "amount": 1}],
+    })
+    assert response.status_code == 409
+    app_db.refresh(kot)
+    assert kot.items == original_items
+    assert kot.total == Decimal("250")
 
 
 def test_mobile_kot_page_lists_occupied_rooms_and_menu(app_db):
