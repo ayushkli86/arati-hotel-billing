@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ..models import Invoice, Payment
@@ -76,12 +77,30 @@ def collect_payment(
         raise ValueError("Payment must be greater than zero and no more than the outstanding balance.")
     if invoice.status not in {"issued", "partial", "paid"} or outstanding <= 0:
         raise ValueError("This receipt is not eligible to receive another payment.")
-    invoice.paid_amount = (Decimal(str(invoice.paid_amount or 0)) + value).quantize(Decimal("0.01"))
-    invoice.balance = (outstanding - value).quantize(Decimal("0.01"))
-    if invoice.balance == 0:
-        invoice.status = "paid"
-    else:
-        invoice.status = "partial"
+    paid_before = Decimal(str(invoice.paid_amount or 0)).quantize(Decimal("0.01"))
+    paid_after = (paid_before + value).quantize(Decimal("0.01"))
+    balance_after = (outstanding - value).quantize(Decimal("0.01"))
+    status_after = "paid" if balance_after == 0 else "partial"
+
+    # A row lock is not effective on SQLite. Compare-and-set the exact values
+    # read above so a concurrent void or payment cannot overwrite newer state.
+    changed = db.execute(
+        update(Invoice)
+        .where(
+            Invoice.id == invoice.id,
+            Invoice.status.in_(("issued", "partial", "paid")),
+            Invoice.status == invoice.status,
+            Invoice.balance == outstanding,
+            Invoice.paid_amount == paid_before,
+        )
+        .values(paid_amount=paid_after, balance=balance_after, status=status_after)
+        .execution_options(synchronize_session=False)
+    )
+    if changed.rowcount != 1:
+        raise ValueError("This receipt changed while the payment was being saved. Refresh and try again.")
+    invoice.paid_amount = paid_after
+    invoice.balance = balance_after
+    invoice.status = status_after
     now = datetime.now(timezone.utc)
     db.add(Payment(
         invoice=invoice, amount=value, method=method, received_by=username,

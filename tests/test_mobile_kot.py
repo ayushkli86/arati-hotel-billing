@@ -106,6 +106,26 @@ def test_billed_kot_cannot_be_edited_through_api(app_db):
     assert kot.total == Decimal("250")
 
 
+def test_web_kot_status_transition_persists_with_compare_and_set(app_db):
+    kot = Kot(
+        kot_number="KOT-WEB-CAS", items="[]", total=Decimal("0"),
+        status="saved", business_date="2026-10-29",
+    )
+    app_db.add(kot)
+    app_db.commit()
+    client = TestClient(app)
+    login(client)
+    page = client.get("/kots")
+    response = client.post(
+        f"/kots/{kot.id}/status",
+        data={"csrf_token": csrf_from_page(page.text), "status": "preparing", "next": "/kots"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    app_db.refresh(kot)
+    assert kot.status == "preparing"
+
+
 def test_mobile_kot_page_lists_occupied_rooms_and_menu(app_db):
     client = TestClient(app)
     login(client)

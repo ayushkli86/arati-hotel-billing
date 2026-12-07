@@ -1066,6 +1066,31 @@ def _auto_extend_overdue_stays(db: Session, now_local=None) -> int:
     return changed
 
 
+def _room_invoice_balances(db: Session, *, exclude_drafts: bool = True) -> dict[int, Decimal]:
+    """Expose a shared folio's outstanding balance on every room linked to it."""
+    statement = (
+        select(Invoice.id, Invoice.room_id, Invoice.invoice_number, Invoice.balance, Stay.room_id)
+        .outerjoin(Stay, Stay.invoice_number == Invoice.invoice_number)
+        .where(Invoice.balance > 0, Invoice.status.in_(("issued", "partial")))
+    )
+    if exclude_drafts:
+        statement = statement.where(Invoice.is_draft.is_(False))
+    room_ids_by_invoice: dict[int, set[int]] = {}
+    balances_by_invoice: dict[int, Decimal] = {}
+    for invoice_id, invoice_room_id, _number, balance, stay_room_id in db.execute(statement):
+        room_ids = room_ids_by_invoice.setdefault(invoice_id, set())
+        if invoice_room_id is not None:
+            room_ids.add(invoice_room_id)
+        if stay_room_id is not None:
+            room_ids.add(stay_room_id)
+        balances_by_invoice[invoice_id] = Decimal(str(balance or 0))
+    result: dict[int, Decimal] = {}
+    for invoice_id, room_ids in room_ids_by_invoice.items():
+        for room_id in room_ids:
+            result[room_id] = result.get(room_id, Decimal("0")) + balances_by_invoice[invoice_id]
+    return result
+
+
 def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
     now_local = local_now()
     _auto_extend_overdue_stays(db, now_local)
@@ -1100,11 +1125,7 @@ def dashboard_data(db: Session, room_filter: str = "attention") -> dict:
         if not _is_demo_guest(stay.guest)
     }
     room_rows = []
-    balances = dict(db.execute(
-        select(Invoice.room_id, func.sum(Invoice.balance))
-        .where(Invoice.balance > 0, Invoice.status.in_(("issued", "partial")), Invoice.is_draft.is_(False), Invoice.room_id.is_not(None))
-        .group_by(Invoice.room_id)
-    ).all())
+    balances = _room_invoice_balances(db, exclude_drafts=True)
     today = now_local.date()
     for room in rooms:
         stay = stay_by_room.get(room.id)
@@ -1483,11 +1504,7 @@ def _room_board_data(db: Session) -> dict:
     reservations_by_room = {}
     for reservation in reservations:
         reservations_by_room.setdefault(reservation.room_id, []).append(reservation)
-    balances = dict(db.execute(
-        select(Invoice.room_id, func.sum(Invoice.balance))
-        .where(Invoice.room_id.is_not(None), Invoice.balance > 0, Invoice.status.in_(("issued", "partial")))
-        .group_by(Invoice.room_id)
-    ).all())
+    balances = _room_invoice_balances(db, exclude_drafts=True)
     rows = []
     for room in rooms:
         stay = stay_by_room.get(room.id)
@@ -1885,20 +1902,32 @@ def _audit(db: Session, user: User, action: str, entity: str, entity_id: str, de
 
 
 def _reverse_invoice_payments(db: Session, user: User, invoice: Invoice, reason: str) -> None:
-    """Post one negative ledger row for each original payment, once."""
+    """Reverse only cash still retained after refunds; refund rows remain intact."""
     original_payments = db.scalars(select(Payment).where(
         Payment.invoice_id == invoice.id, Payment.entry_type == "payment",
-    )).all()
+    ).order_by(Payment.id)).all()
+    refunded = db.scalar(select(func.coalesce(func.sum(Refund.amount), 0)).where(
+        Refund.invoice_id == invoice.id, Refund.kind == "refund",
+    )) or Decimal("0")
+    refund_remaining = max(Decimal("0"), Decimal(str(refunded)))
+    reversed_total = Decimal("0")
+    now = local_now()
     for payment in original_payments:
         already_reversed = db.scalar(select(Payment.id).where(
             Payment.reversal_of_id == payment.id, Payment.entry_type == "reversal",
         ))
         if already_reversed:
             continue
-        now = local_now()
+        gross = max(Decimal("0"), Decimal(str(payment.amount)))
+        refund_share = min(gross, refund_remaining)
+        refund_remaining -= refund_share
+        retained = gross - refund_share
+        reversed_total += retained
+        # Keep a zero-value reversal marker when a payment was fully refunded so
+        # retries cannot later reverse that original cash receipt a second time.
         db.add(Payment(
             invoice_id=invoice.id,
-            amount=-abs(Decimal(str(payment.amount))),
+            amount=-retained,
             method=payment.method,
             paid_at=now.astimezone(timezone.utc).replace(tzinfo=None),
             received_by=user.username,
@@ -1910,9 +1939,10 @@ def _reverse_invoice_payments(db: Session, user: User, invoice: Invoice, reason:
             idempotency_key=f"reversal:payment:{payment.id}:{reason[:20]}",
             reversal_of_id=payment.id,
         ))
-    paid = sum((Decimal(str(p.amount)) for p in original_payments), Decimal("0"))
-    if paid:
-        invoice.paid_amount = max(Decimal("0"), Decimal(str(invoice.paid_amount)) - paid)
+    if reversed_total:
+        invoice.paid_amount = max(
+            Decimal("0"), Decimal(str(invoice.paid_amount)) - reversed_total,
+        )
         invoice.balance = Decimal(str(invoice.total)) - Decimal(str(invoice.paid_amount))
         invoice.status = (
             "paid" if invoice.balance <= 0
@@ -3903,13 +3933,18 @@ def order_set_status(
     if len(note) > 500:
         raise HTTPException(422, "The staff note must be 500 characters or fewer.")
     previous = order.status
-    order.status = status
-    order.updated_at = models.utcnow()
-    order.user_id = user.id
+    now = models.utcnow()
+    values = {"status": status, "updated_at": now, "user_id": user.id}
     if status in {"completed", "cancelled"}:
-        order.closed_at = models.utcnow()
+        values["closed_at"] = now
     if note:
-        order.notes = f"{order.notes}\nStaff: {note}".strip()[-2000:]
+        values["notes"] = f"{order.notes}\nStaff: {note}".strip()[-2000:]
+    changed = db.execute(
+        update(Order).where(Order.id == order.id, Order.status == previous).values(**values)
+    )
+    if changed.rowcount == 0:
+        db.rollback()
+        raise HTTPException(409, "This order changed on another device. Refresh and retry.")
     _audit(db, user, "order.status", "order", order.order_number,
            f"{previous} → {status}" + (f" · {note}" if note else ""))
     db.commit()
@@ -4095,7 +4130,9 @@ def invoices_page(request: Request, q: str = "", status: str = "all", room_id: i
         selected_room = db.get(Room, room_id)
         if selected_room is None:
             raise HTTPException(404, "Room not found.")
-        query = query.where(Invoice.room_id == room_id)
+        query = query.outerjoin(Stay, Stay.invoice_number == Invoice.invoice_number).where(
+            or_(Invoice.room_id == room_id, Stay.room_id == room_id),
+        ).distinct()
     invoices = [
         invoice for invoice in db.scalars(query.limit(1000)).all()
         if not _is_demo_invoice(invoice)
@@ -6112,10 +6149,17 @@ async def kot_cut(request: Request, kot_id: int, db: Session = Depends(get_db)):
             status_code=303,
         )
     now_utc = local_now().astimezone(timezone.utc).replace(tzinfo=None)
-    kot.status = "ready"
-    kot.cut_at = now_utc
-    kot.cut_by_id = user.id
-    kot.updated_at = now_utc
+    changed = db.execute(
+        update(Kot)
+        .where(Kot.id == kot.id, Kot.status == kot.status)
+        .values(status="ready", cut_at=now_utc, cut_by_id=user.id, updated_at=now_utc)
+    )
+    if changed.rowcount != 1:
+        db.rollback()
+        return RedirectResponse(
+            toast_url(next_url, "This KOT changed on another device. Refresh before cutting it.", "warning"),
+            status_code=303,
+        )
     _audit(
         db, user, "kot.cut", "kot", kot.kot_number,
         f"Ready by {_staff_name(user)} · room {kot.room_number or kot.table_number or 'walk-in'}",
@@ -6238,11 +6282,16 @@ async def kot_set_status(request: Request, kot_id: int, db: Session = Depends(ge
             status_code=303,
         )
     now_utc = local_now().astimezone(timezone.utc).replace(tzinfo=None)
-    kot.status = target
-    kot.updated_at = now_utc
+    values = {"status": target, "updated_at": now_utc}
     if target == "ready" and kot.cut_at is None:
-        kot.cut_at = now_utc
-        kot.cut_by_id = user.id
+        values["cut_at"] = now_utc
+        values["cut_by_id"] = user.id
+    changed = db.execute(
+        update(Kot).where(Kot.id == kot.id, Kot.status == kot.status).values(**values)
+    )
+    if changed.rowcount == 0:
+        db.rollback()
+        raise HTTPException(409, "This KOT changed on another device. Refresh and retry.")
     _audit(db, user, "kot.status", "kot", kot.kot_number, f"{current} → {target}")
     db.commit()
     return RedirectResponse(
@@ -6340,10 +6389,27 @@ async def void_invoice(
             409,
             "This receipt is linked to an active checked-in stay. Complete checkout before voiding the receipt.",
         )
-    if db.scalar(select(func.count(Payment.id)).where(Payment.invoice_id == invoice.id)):
+    expected_status = invoice.status
+    has_payment = select(Payment.id).where(or_(
+        Payment.invoice_id == invoice.id,
+        (Payment.invoice_id.is_(None)) & (Payment.invoice_number == invoice.invoice_number),
+    )).exists()
+    changed = db.execute(
+        update(Invoice)
+        .where(
+            Invoice.id == invoice.id,
+            Invoice.status == expected_status,
+            Invoice.status.notin_(("draft", "void")),
+            ~has_payment,
+        )
+        .values(status="void")
+        .execution_options(synchronize_session=False)
+    )
+    if changed.rowcount != 1:
+        db.rollback()
         raise HTTPException(
             409,
-            "This receipt has recorded payments. Refund the payment instead of voiding the receipt.",
+            "This receipt changed or has recorded payments. Refresh it; refund recorded payments instead of voiding the receipt.",
         )
     invoice.status = "void"
     _audit(db, user, "invoice.void", "invoice", invoice.invoice_number,
