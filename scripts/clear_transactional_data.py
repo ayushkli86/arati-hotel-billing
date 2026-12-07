@@ -147,6 +147,10 @@ def clear_database(db_path: Path, *, dry_run: bool, vacuum: bool) -> int:
                     f"DELETE FROM sqlite_sequence WHERE name IN ({placeholders})",
                     cleared,
                 )
+            # Occupancy is read from rooms.status, not from stays; without this
+            # the dashboard still shows the cleared stays as occupied rooms.
+            if "rooms" in existing:
+                conn.execute("UPDATE rooms SET status = 'available'")
 
         after = _counts(conn, kept + cleared)
         _print_counts(f"Cleared {db_path}:", before, after)
