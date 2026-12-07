@@ -9,7 +9,6 @@ server down, like a normal desktop program.
 """
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
 import shutil
@@ -20,6 +19,12 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+
+IS_WINDOWS = sys.platform.startswith("win")
+if IS_WINDOWS:
+    import msvcrt  # noqa: PLC0415
+else:
+    import fcntl  # noqa: PLC0415
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -67,6 +72,14 @@ def _configure_logging() -> None:
 
 def _notify_error(message: str) -> None:
     logging.error(message)
+    if IS_WINDOWS:
+        try:
+            import ctypes  # noqa: PLC0415
+
+            ctypes.windll.user32.MessageBoxW(0, message, "Arati Hotel", 0x10)
+        except Exception:
+            logging.exception("Could not show Windows error dialog")
+        return
     for command in (
         ["zenity", "--error", "--title=Arati Hotel", f"--text={message}"],
         ["notify-send", "-u", "critical", "Arati Hotel", message],
@@ -83,14 +96,20 @@ def _acquire_instance_lock() -> bool:
     """Only one Arati Hotel server/window may own the database at a time."""
     global _lock_handle
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    handle = (APP_DIR / "desktop.lock").open("w")
+    handle = (APP_DIR / "desktop.lock").open("a+")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        if IS_WINDOWS:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
         handle.close()
         return False
-    handle.write(str(os.getpid()))
-    handle.flush()
+    if not IS_WINDOWS:
+        handle.truncate(0)
+        handle.write(str(os.getpid()))
+        handle.flush()
     _lock_handle = handle
     return True
 
@@ -140,6 +159,28 @@ def _ensure_database() -> None:
     engine.dispose()
 
 
+def _find_app_browser() -> str | None:
+    """Find a Chromium-based browser that supports ``--app`` windows."""
+    if IS_WINDOWS:
+        bases = [
+            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        relative = (
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        )
+        for rel in relative:
+            for base in bases:
+                if base and (Path(base) / rel).exists():
+                    return str(Path(base) / rel)
+        return next((shutil.which(c) for c in ("chrome", "msedge") if shutil.which(c)), None)
+    candidates = ["google-chrome", "chromium", "chromium-browser", "chrome"]
+    return next((c for c in candidates if shutil.which(c)), None)
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind((HOST, 0))
@@ -160,7 +201,9 @@ def _wait_for_server(port: int, timeout: float = 30.0) -> None:
 
 
 def _create_desktop_shortcut() -> None:
-    """Create a .desktop file for the application menu."""
+    """Create a .desktop file for the application menu (Linux only)."""
+    if not sys.platform.startswith("linux"):
+        return
     try:
         desktop_dir = Path.home() / ".local" / "share" / "applications"
         desktop_dir.mkdir(parents=True, exist_ok=True)
@@ -219,8 +262,7 @@ def main() -> int:
         logging.info("Server ready at http://%s:%s", HOST, port)
 
         url = f"http://{HOST}:{port}"
-        chrome_candidates = ["google-chrome", "chromium", "chromium-browser", "chrome"]
-        chrome = next((c for c in chrome_candidates if shutil.which(c)), None)
+        chrome = _find_app_browser()
 
         if chrome:
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -228,12 +270,12 @@ def main() -> int:
                 chrome,
                 "--app=" + url,
                 "--user-data-dir=" + str(PROFILE_DIR),
-                "--class=arati-hotel",
                 "--window-size=1600,950",
                 "--no-first-run",
                 "--no-default-browser-check",
-                "--name=Arati Hotel",
             ]
+            if not IS_WINDOWS:
+                cmd += ["--class=arati-hotel", "--name=Arati Hotel"]
             logging.info("Opening app window with %s", chrome)
             proc = subprocess.Popen(cmd)
             try:
@@ -261,7 +303,10 @@ def main() -> int:
         )
         return 1
     finally:
-        print("Closing Arati Hotel...")
+        try:
+            print("Closing Arati Hotel...")
+        except Exception:  # no console when started with pythonw.exe
+            pass
         logging.info("Closing Arati Hotel")
         if server is not None:
             server.should_exit = True

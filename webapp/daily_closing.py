@@ -14,7 +14,6 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from weasyprint import HTML
 
 from . import reporting
 from .models import AuditLog, DailyReport, HotelSetting, Invoice, Payment, Refund, SchedulerRun, User, utcnow
@@ -120,6 +119,10 @@ def generate_report(
         filename = f"daily-sales-{day}-v{version}.pdf"
         destination = output_dir / filename
         temporary = output_dir / f".{filename}.tmp"
+        # Imported lazily: on Windows WeasyPrint needs the GTK/Pango runtime,
+        # and a missing runtime must not stop the whole app from starting.
+        from weasyprint import HTML  # noqa: PLC0415
+
         pdf = HTML(string=_daily_report_document(db, report)).write_pdf()
         try:
             temporary.write_bytes(pdf)

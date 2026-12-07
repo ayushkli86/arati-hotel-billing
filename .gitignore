@@ -72,3 +72,6 @@ arati-hotel-billing.zip
 .env
 .env.*
 !.env.example
+
+# Local UI migration snapshot
+.ui-migration-backup/
