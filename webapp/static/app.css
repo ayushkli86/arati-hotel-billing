@@ -44,7 +44,7 @@
   --bg: var(--color-background);
   --info-on-light: #21732A;
   color-scheme: light;
-  font-family: Inter, "Noto Sans Devanagari", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", "Noto Sans Devanagari", sans-serif;
 }
 body { font-feature-settings: "cv11", "ss01"; background:var(--color-background); color:var(--color-text-primary); }
 .sidebar { background:var(--color-primary); border-right:0; }

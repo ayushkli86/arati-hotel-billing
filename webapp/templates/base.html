@@ -4,24 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}BilledIn{% endblock %} · BilledIn</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = { theme: { extend: {
-      fontFamily: {
-        sans: ['Inter', 'Noto Sans Devanagari', 'ui-sans-serif', 'system-ui'],
-        display: ['Playfair Display', 'Georgia', 'serif'],
-      }
-    } } };
-  </script>
-  <script defer src="https://unpkg.com/htmx.org@2.0.4"></script>
-  <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
+  <script defer src="/static/vendor/htmx.min.js"></script>
+  <script defer src="/static/vendor/alpine.min.js"></script>
   <link rel="icon" type="image/svg+xml" href="/static/billedin-logo.svg">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700;800&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/fonts.css">
   <link rel="stylesheet" href="/static/phosphor/style.css">
   <link rel="stylesheet" href="/static/phosphor/weights.css">
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/tailwind.css">
   {% block extra_head %}{% endblock %}
 </head>
 <body class="min-h-screen text-slate-900 antialiased" style="background:var(--color-background);color:var(--color-text-primary);">

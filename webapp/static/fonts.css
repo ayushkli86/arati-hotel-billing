@@ -1,0 +1,8 @@
+/* Self-hosted Playfair Display (latin, variable 400-900) — was 3 remote fonts. */
+@font-face {
+  font-family: "Playfair Display";
+  font-style: normal;
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/static/fonts/playfair-display.woff2") format("woff2");
+}

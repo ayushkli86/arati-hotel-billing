@@ -37,6 +37,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from .defaults import DEFAULT_SETTINGS
@@ -672,6 +673,20 @@ def _backfill_business_dates(bind=engine) -> None:
 
 
 _docs_enabled = not _is_production() or os.getenv("ARATI_WEB_DOCS", "0").strip().lower() in {"1", "true", "yes", "on"}
+class _GZipExceptStream(GZipMiddleware):
+    """Compress text responses but never the KOT event stream.
+
+    GZip holds bytes until its compressor emits output, which would stall live
+    kitchen updates; SSE payloads are tiny anyway.
+    """
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].endswith("/stream"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 app = FastAPI(
     title="Arati Hotel · Khandbari",
     version="1.0.0",
@@ -688,6 +703,9 @@ app.add_middleware(
     same_site="lax",
     https_only=os.getenv("ARATI_WEB_HTTPS", "1" if _is_production() else "0") == "1",
 )
+app.add_middleware(_GZipExceptStream, minimum_size=500, compresslevel=6)
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     """Browser-enforced hardening for every response.
@@ -708,10 +726,10 @@ async def security_headers(request: Request, call_next):
     headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://unpkg.com; "
-        "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://fonts.googleapis.com; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; "
-        "font-src 'self' data: https://fonts.gstatic.com; "
+        "font-src 'self' data:; "
         "connect-src 'self'; "
         "object-src 'none'; "
         "base-uri 'self'; "
